@@ -1,6 +1,13 @@
 import type { ChatMsg } from '@/api/client';
-import { mainApiAvailable, requestCompletion, requestViaMainApi } from '@/api/client';
-import { apiSettings, engineActiveHere, getChannelForTask } from '@/api/settings';
+import {
+  bindPresetAssemblyGuards,
+  currentPresetAvailable,
+  mainApiAvailable,
+  requestCompletion,
+  requestViaMainApi,
+  requestViaPreset,
+} from '@/api/client';
+import { apiSettings, engineActiveHere } from '@/api/settings';
 import type { TaskType } from '@/api/settings';
 import type { STMessage, WorldInfoEntry } from '@/st/context';
 import { getContext, getCheckWorldInfo, getEjsTemplate, setMessageText } from '@/st/context';
@@ -9,7 +16,8 @@ import { addSummary, classifyNpcPresence, deriveMemory, finalizeDelta, fmtVarOps
 import { selectKnowledgeForSummary } from './knowledge';
 import { extractJsonObject } from './json';
 import { clearInjection, refreshInjection, renderHistoryNodes, selectHistoryNodesBefore } from './inject';
-import { buildBatchSummaryPrompt, buildBatchThinking, buildCharCardSystem, buildPersonaSystem, buildResummaryPrompt, buildSummaryPrompt, buildSummaryThinking, buildWorldInfoSystem, fmtItemLogInline, JAILBREAK_PROMPT, RESUMMARY_THINKING_CHECKLIST, selectRecentResolvedPlans } from './prompts';
+import { buildBatchSummaryPrompt, buildBatchThinking, buildCharCardSystem, buildPersonaSystem, buildResummaryPrompt, buildSummaryPrompt, buildSummaryThinking, buildWorldInfoSystem, fmtItemLogInline, JAILBREAK_PROMPT, PRESET_TASK_FINAL, PRESET_TASK_SWITCH, RESUMMARY_THINKING_CHECKLIST, selectRecentResolvedPlans } from './prompts';
+import { resolvePresetSelection } from './presetMode';
 import { clampToTimeTags, cleanBody, parseTimeRange, syncTimeTagRegex, writeItemLogTag, writeVarLogTag } from './timeTag';
 import { renderSourceHints, type SourceExcerpt } from './sourceHints';
 import { memory, recomputeDerived, scheduleLeafFlush } from './store';
@@ -149,14 +157,19 @@ function isWorldInfoEntryExcluded(entry: WorldInfoEntry): boolean {
  * checkWorldInfo / getWorldInfoPrompt 共用。
  */
 function buildScanText(chat: STMessage[], targets: number[], name1: string, name2: string): string[] {
-  return targets
-    .map(i => {
-      const m = chat[i];
-      if (!m) return '';
-      const who = m.is_user ? name1 || 'User' : m.name || name2 || 'Char';
-      return `${who}: ${clampToTimeTags(m.mes)}`;
-    })
-    .filter(Boolean);
+  return buildScanPrompts(chat, targets, name1, name2).map(m => m.content);
+}
+
+/** 同 buildScanText,保留楼层角色;预设模式交给酒馆助手按主聊同款规则激活世界书。 */
+function buildScanPrompts(chat: STMessage[], targets: number[], name1: string, name2: string): ChatMsg[] {
+  const out: ChatMsg[] = [];
+  for (const i of targets) {
+    const m = chat[i];
+    if (!m) continue;
+    const who = m.is_user ? name1 || 'User' : m.name || name2 || 'Char';
+    out.push({ role: m.is_user ? 'user' : 'assistant', content: `${who}: ${clampToTimeTags(m.mes)}` });
+  }
+  return out;
 }
 
 // ST 内部:WI 实际预算 = world_info_budget(默认25%) × maxContext,超出即截断条目(蓝灯也不例外)。
@@ -960,20 +973,63 @@ async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
 /**
  * 解析某摘要任务实际怎么发请求:
  *  - 指派了副 API 渠道 → 用该渠道(requestCompletion);
- *  - 未指派(空)→ 跟随主 API(requestViaMainApi → generateRaw,用主界面当前在用的 API,不带聊天历史)。
+ *  - 未指派(空)→ 跟随主 API(requestViaMainApi → generateRaw,用主界面当前在用的 API,不带聊天历史);
+ *  - 所用 API 设了「使用 ST 预设」→ 经酒馆助手借预设组装(requestViaPreset),API 仍按上两条走。
  * 主 API 也不可用(ST 无 generateRaw)时返回 error,调用方据此早退并写 lastError。
  */
-function resolveSender(
-  task: TaskType,
-): { send: (messages: ChatMsg[]) => Promise<string>; label: string } | { error: string } {
-  const channel = getChannelForTask(task);
+interface SendOptions {
+  /** 预设模式:供世界书关键词扫描的剧情楼层 */
+  worldInfoScanPrompts?: ChatMsg[];
+  /** 预设模式:提示词定型、即将发请求时回调 */
+  onAssembled?: () => void;
+}
+
+interface Sender {
+  send: (messages: ChatMsg[], opts?: SendOptions) => Promise<string>;
+  label: string;
+  /** 借 ST 预设组装:破限/角色卡/人设/世界书由预设提供,任务消息只放本插件自己的部分 */
+  preset: boolean;
+}
+
+function resolveSender(task: TaskType): Sender | { error: string } {
+  const selection = resolvePresetSelection(task);
+  if (selection.removedPreset) {
+    toast(`ST 预设「${selection.removedPreset}」已不存在,记忆整理已切回独立组装`, 'warning');
+  }
+  const channel = selection.channel;
+  if (selection.mode !== 'independent') {
+    if (!currentPresetAvailable()) {
+      return { error: '设置为「使用 ST 预设」,但未检测到酒馆助手(请安装并启用,或在设置里切回独立组装)' };
+    }
+    const presetName = selection.mode === 'named-preset' ? (selection.presetName ?? '') : undefined;
+    const apiLabel = channel ? `渠道「${channel.name}」(${channel.model})` : '主 API(主界面当前在用)';
+    const presetLabel = presetName === undefined ? 'ST 当前预设' : `ST 预设「${presetName}」`;
+    return {
+      send: (messages, opts) => requestViaPreset(messages, { ...opts, presetName, channel }),
+      label: `${apiLabel} · ${presetLabel}`,
+      preset: true,
+    };
+  }
   if (channel) {
-    return { send: messages => requestCompletion(channel, messages), label: `渠道「${channel.name}」(${channel.model})` };
+    return {
+      send: messages => requestCompletion(channel, messages),
+      label: `渠道「${channel.name}」(${channel.model})`,
+      preset: false,
+    };
   }
   if (!mainApiAvailable()) {
     return { error: '未指派副 API 渠道,且当前主 API 不可用(请填好主 API 后重试,或为本任务单独指派渠道)' };
   }
-  return { send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)' };
+  return { send: messages => requestViaMainApi(messages), label: '主 API(主界面当前在用)', preset: false };
+}
+
+/** 预设模式的任务消息:切换头 + 本插件任务正文 + 收尾指令(破限/设定类交给预设,不重复附加)。 */
+function presetTaskMessages(body: ChatMsg[]): ChatMsg[] {
+  return [
+    { role: 'system', content: PRESET_TASK_SWITCH },
+    ...body,
+    { role: 'user', content: PRESET_TASK_FINAL },
+  ];
 }
 
 /**
@@ -982,15 +1038,16 @@ function resolveSender(
  * 全部失败则抛出最后一次的错误,由调用方写 lastError。
  */
 async function sendAndParse<T>(
-  send: (messages: ChatMsg[]) => Promise<string>,
+  send: Sender['send'],
   messages: ChatMsg[],
   parse: (raw: string) => T,
+  sendOpts?: SendOptions,
 ): Promise<T> {
   const maxRetries = Math.max(0, apiSettings.summaryMaxRetries | 0);
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return parse(await send(messages));
+      return parse(await send(messages, sendOpts));
     } catch (e) {
       lastErr = e;
       if (attempt < maxRetries) {
@@ -1132,7 +1189,7 @@ function applyLeafForFloor(
 async function summarizeFloorWork(
   chat: STMessage[],
   aiFloor: number,
-  sender: { send: (messages: ChatMsg[]) => Promise<string>; label: string },
+  sender: Sender,
   options: Pick<RunSummaryOptions, 'replaceLeaf' | 'onRequestStart'> = {},
 ): Promise<void> {
   const ctx = getContext();
@@ -1154,9 +1211,10 @@ async function summarizeFloorWork(
   const stateBefore = deriveMemory(chat, beforeIndex);
   const history = renderHistoryNodes(selectHistoryNodesBefore(memory.summaries, chat, beforeIndex));
 
-  const worldInfo = await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
-  const charCard = fetchCharCard();
-  const persona = fetchUserPersona();
+  // 预设模式:世界书/角色卡/人设由预设按主聊同款规则提供,这里不再取
+  const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, targets, ctx.name1, ctx.name2);
+  const charCard = sender.preset ? '' : fetchCharCard();
+  const persona = sender.preset ? '' : fetchUserPersona();
 
   const openPlansOrdered = stateBefore.plans.filter(p => p.status === 'open');
   // 了解清单只给相关角色(主要/在场/本轮正文点名),省 token;顺序即提示词里的 k1/k2…
@@ -1198,8 +1256,8 @@ async function summarizeFloorWork(
   });
 
   const checklist = buildSummaryThinking(ctx.name1, !!knowledgeShown);
-  const messages: ChatMsg[] = [];
-  const jb = apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  let messages: ChatMsg[] = [];
+  const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
@@ -1210,7 +1268,17 @@ async function summarizeFloorWork(
     { role: 'user', content: prompt.user },
     { role: 'system', content: checklist },
   );
-  options.onRequestStart?.();
+  // 预设模式下「请求已发起」以提示词定型为准(组装期间还要排队、改写全局状态)
+  let sendOpts: SendOptions | undefined;
+  if (sender.preset) {
+    messages = presetTaskMessages(messages);
+    sendOpts = {
+      worldInfoScanPrompts: buildScanPrompts(chat, targets, ctx.name1, ctx.name2),
+      onAssembled: options.onRequestStart,
+    };
+  } else {
+    options.onRequestStart?.();
+  }
   const delta = await sendAndParse(sender.send, messages, raw => {
     console.log('[柏宝书] 摘要原始返回(未清洗):\n', raw);
     const d = extractJsonObject<SummaryDelta>(raw);
@@ -1219,7 +1287,7 @@ async function summarizeFloorWork(
       throw new Error(raw.trim() ? '摘要失败:AI道歉或掉格式' : '摘要失败:AI空回');
     }
     return { ...d, summary } as SummaryDelta & { summary: string };
-  });
+  }, sendOpts);
 
   applyLeafForFloor(chat, aiFloor, delta, stateBefore, options.replaceLeaf, knowledgeShown);
   engineState.lastRunAt = Date.now();
@@ -1321,7 +1389,7 @@ export function planBatches(chat: STMessage[], floors: number[], maxChars: numbe
 async function summarizeBatchWork(
   chat: STMessage[],
   block: number[],
-  sender: { send: (messages: ChatMsg[]) => Promise<string>; label: string },
+  sender: Sender,
 ): Promise<void> {
   const ctx = getContext();
   if (!ctx) throw new Error('无 ST 上下文');
@@ -1342,10 +1410,10 @@ async function summarizeBatchWork(
   });
   const content = segments.join('\n\n');
 
-  // 世界书按整块合并正文激活一次(省去逐楼激活)
-  const worldInfo = await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
-  const charCard = fetchCharCard();
-  const persona = fetchUserPersona();
+  // 世界书按整块合并正文激活一次(省去逐楼激活);预设模式交给预设
+  const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
+  const charCard = sender.preset ? '' : fetchCharCard();
+  const persona = sender.preset ? '' : fetchUserPersona();
 
   const prompt = buildBatchSummaryPrompt({
     user: ctx.name1,
@@ -1358,8 +1426,8 @@ async function summarizeBatchWork(
   });
 
   const checklist = buildBatchThinking(block.length);
-  const messages: ChatMsg[] = [];
-  const jb = apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  let messages: ChatMsg[] = [];
+  const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
   if (jb) messages.push({ role: 'system', content: jb });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
@@ -1369,6 +1437,11 @@ async function summarizeBatchWork(
     { role: 'user', content: prompt.user },
     { role: 'system', content: checklist },
   );
+  let sendOpts: SendOptions | undefined;
+  if (sender.preset) {
+    messages = presetTaskMessages(messages);
+    sendOpts = { worldInfoScanPrompts: buildScanPrompts(chat, allTargets, ctx.name1, ctx.name2) };
+  }
 
   // 解析 { floors: [...] };校验长度等于块楼数(缺楼/多楼都算失败,触发重试/回退)
   const list = await sendAndParse(sender.send, messages, raw => {
@@ -1390,7 +1463,7 @@ async function summarizeBatchWork(
       throw new Error('批量摘要失败:有楼层缺 summary');
     }
     return cleaned as Array<SummaryDelta & { summary: string }>;
-  });
+  }, sendOpts);
 
   // 逐楼落叶(块内顺序,严格按 block 升序)。批量只取 summary + 起止时间:
   // 显式剥掉 items/plans/location —— 这些跨多楼难保顺序正确(易致计划/时间错乱),
@@ -1617,8 +1690,8 @@ export async function checkResummary(): Promise<number> {
     const prompt = buildResummaryPrompt({ user: ctx.name1, char: ctx.name2, content, level: level + 1 });
 
     try {
-      const jb = apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
-      const messages: ChatMsg[] = [];
+      const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+      let messages: ChatMsg[] = [];
       if (jb) messages.push({ role: 'system', content: jb });
       // 自定义模板已自带全部补充段时 system 为空;空内容消息部分接口会拒收
       if (prompt.system) messages.push({ role: 'system', content: prompt.system });
@@ -1626,6 +1699,7 @@ export async function checkResummary(): Promise<number> {
         { role: 'user', content: prompt.user + hints },
         { role: 'system', content: RESUMMARY_THINKING_CHECKLIST },
       );
+      if (sender.preset) messages = presetTaskMessages(messages);
       // 发请求 + 解析,失败按设置重试(请求报错或 JSON 无效/缺 summary 都算失败)
       const delta = await sendAndParse(sender.send, messages, raw => {
         console.log('[柏宝书] 总结原始返回(未清洗):\n', raw);
@@ -1779,8 +1853,8 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
   engineState.running = true;
   engineState.lastError = '';
   try {
-    const jb = apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
-    const messages: ChatMsg[] = [];
+    const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+    let messages: ChatMsg[] = [];
     if (jb) messages.push({ role: 'system', content: jb });
     // 同自动压缩:system 可能为空,空消息不发
     if (prompt.system) messages.push({ role: 'system', content: prompt.system });
@@ -1788,6 +1862,7 @@ export async function summarizeSelected(nodeIds: string[]): Promise<{ made: numb
       { role: 'user', content: prompt.user + hints },
       { role: 'system', content: RESUMMARY_THINKING_CHECKLIST },
     );
+    if (sender.preset) messages = presetTaskMessages(messages);
     const delta = await sendAndParse(sender.send, messages, raw => {
       console.log('[柏宝书] 强制总结原始返回(未清洗):\n', raw);
       const d = extractJsonObject<{ summary?: string }>(raw);
@@ -1885,6 +1960,8 @@ export function bindEngine(): void {
   const et = ctx.eventTypes;
 
   normalizeBacklogNotices(ctx.chat ?? []);
+  // 预设模式:主聊天让行的放开时机 + {{lastUserMessage}} 原始 handler(须在任何组装前记下)
+  bindPresetAssemblyGuards();
   console.log('[柏宝书] bindEngine 执行,监听', et.USER_MESSAGE_RENDERED, et.GENERATION_STARTED);
 
   // 发新消息:此刻末尾 AI 是「上一条已定稿」的回复,从最早缺口开始顺序追赶到它。

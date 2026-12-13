@@ -1,4 +1,5 @@
 import { hydrateSettings } from '@/api/settings';
+import { holdPresetAssemblyForMainPrompt, releaseMainPromptHold } from '@/api/client';
 import { bindEngine, handleGenerationIntercept } from '@/memory/engine';
 import { runVectorRecall, shouldRecallForType } from '@/memory/vector/recall';
 import { refreshInjection } from '@/memory/inject';
@@ -34,9 +35,12 @@ const HOST_ID = 'bbs-app-host';
   abort: (immediately: boolean) => void,
   type: string | undefined,
 ): Promise<void> => {
+  // 上一轮主聊天的让行若漏放(被别的拦截器中止等),新一轮开始时先放开,免得下面等摘要时把它挡死
+  releaseMainPromptHold();
+  let intercepted = false;
   try {
     // 先走积压拦截:返回 true = 已 abort 本次生成,无需召回(生成不会发生)。
-    const intercepted = await handleGenerationIntercept(type, abort);
+    intercepted = await handleGenerationIntercept(type, abort);
     // 放行且该类型需要召回 → 阻塞式向量召回(写注入槽后再放行生成)。
     // 召回内部自带向量开关/可用性判断,失败静默降级,绝不影响生成。
     if (!intercepted && shouldRecallForType(type)) {
@@ -45,6 +49,9 @@ const HOST_ID = 'bbs-app-host';
   } catch (e) {
     console.error('[柏宝书] 生成拦截器异常(放行本次生成)', e);
   }
+  // 放行主聊天组装前,让预设模式的后台摘要让出全局状态(见 holdPresetAssemblyForMainPrompt);
+  // 放在召回之后,免得召回耗时把让行保险丝提前烧完
+  if (!intercepted) await holdPresetAssemblyForMainPrompt();
 };
 
 /**

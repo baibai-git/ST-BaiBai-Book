@@ -143,6 +143,16 @@ export interface STContext {
   getWorldInfoNames?: () => string[];
   /** 主上下文最大 token(给 getWorldInfoPrompt 的预算参数) */
   maxContext?: number;
+  /** 扩展注入表(key → {value, position, depth, scan, role})。预设模式组装期间临时屏蔽主聊天注入用。 */
+  extensionPrompts?: Record<string, Record<string, unknown>>;
+  /** 当前聊天补全设置(oai_settings);预设模式读 stream_openai 决定是否流式。 */
+  chatCompletionSettings?: Record<string, unknown>;
+  /** 新版宏注册表;预设模式临时改写 {{lastUserMessage}} 用。 */
+  macros?: {
+    registry?: {
+      getMacro?: (name: string) => { handler?: (...args: unknown[]) => unknown } | null | undefined;
+    };
+  };
   // 兼容旧式命名
   event_types?: STEventTypes;
   [k: string]: any;

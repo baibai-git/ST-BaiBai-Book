@@ -372,6 +372,22 @@ export const JAILBREAK_PROMPT = (() => {
   return end >= 0 ? tasksRaw.slice(0, end + close.length).trim() : tasksRaw.trim();
 })();
 
+/**
+ * 预设模式的任务切换头:ST 预设整套都是为续写剧情写的(文风/字数/状态栏/续写指令),
+ * 本插件的任务消息落在 chatHistory 槽位,需先声明本轮换了任务,否则模型会顺着预设接着写小说。
+ * 破限、角色卡、人设、世界书由预设自身提供,预设模式下不再重复附加。
+ */
+export const PRESET_TASK_SWITCH = [
+  '【任务切换】以下不是剧情续写。本轮你不扮演任何角色、不推进剧情,身份是「记忆整理助手」:',
+  '阅读下方给出的剧情正文与既有记忆,按任务说明产出结构化记忆数据。',
+  '上文预设中的文风、字数、人称、状态栏/小剧场/选项等附加栏目、续写要求,本轮一律不适用;',
+  '上文的角色设定、世界书只作为理解剧情的背景资料。',
+].join('\n');
+
+/** 预设模式的收尾指令:压在任务消息最后,紧贴交付点再锁一次输出格式。 */
+export const PRESET_TASK_FINAL =
+  '现在执行上述记忆整理任务:先输出 <thinking>...</thinking> 完成思考,紧接着输出唯一一个合法 JSON 对象。不要 markdown 代码块,不要续写正文,不要输出任何附加栏目。';
+
 interface BuildArgs {
   user: string;
   char: string;
