@@ -4,7 +4,7 @@ import * as settings from '@/api/settings';
 import * as context from '@/st/context';
 import type { STContext, STMessage } from '@/st/context';
 import * as notices from '@/st/toast';
-import { batchBackfill, checkResummary, currentSummaryPromise, handleGenerationIntercept, openingPendingFloor, planBatches, summarizeFloor, summarizeSelected } from './engine';
+import { batchBackfill, bindEngine, checkResummary, currentSummaryPromise, handleGenerationIntercept, openingPendingFloor, planBatches, summarizeFloor, summarizeSelected } from './engine';
 import { buildBatchThinking, buildResummaryPrompt, buildSummaryThinking, RESUMMARY_THINKING_CHECKLIST, SUMMARY_OUTPUT_PROTOCOL } from './prompts';
 
 /** 新提示词的成文顺序段落标记(替代旧 RULE_SUMMARY_COMPOSITION 常量)。 */
@@ -157,6 +157,91 @@ describe('opening generation interception', () => {
     expect(notices.toast).not.toHaveBeenCalled();
     expect(client.requestViaMainApi).toHaveBeenCalledOnce();
     expect(chat[1].extra?.bbs_leaf?.text).toBe(summary.summary);
+  });
+});
+
+describe('stable summary inputs', () => {
+  it('waits for a new user turn, ignoring old renders, inserted messages and speculative generation', async () => {
+    const chat = [message(true), message()];
+    useChat(chat);
+    const handlers = new Map<string, (...args: unknown[]) => void>();
+    Object.assign(context.getContext()!, {
+      eventTypes: { USER_MESSAGE_RENDERED: 'render', GENERATION_STARTED: 'start', MESSAGE_SENT: 'sent' },
+      eventSource: { on: handlers.set.bind(handlers) },
+    });
+    bindEngine();
+    handlers.get('render')?.(0);
+    handlers.get('sent')?.(0);
+    handlers.get('start')?.('normal', {}, false);
+    await currentSummaryPromise();
+    await handleGenerationIntercept('normal', vi.fn());
+    await currentSummaryPromise();
+    expect(client.requestViaMainApi).not.toHaveBeenCalled();
+
+    chat.push(message(true));
+    handlers.get('sent')?.(2);
+    await currentSummaryPromise();
+    expect(client.requestViaMainApi).toHaveBeenCalledOnce();
+    expect(chat[1].extra?.bbs_leaf?.text).toBe(summary.summary);
+  });
+
+  it.each(['...', '<think>reasoning</think>', '<bbs_start>10:00</bbs_start><bbs_end>10:01</bbs_end>'])(
+    'never sends the user alone when the reply contains only %s', async mes => {
+      const chat = [message(true), message(false, { mes }), message(true)];
+      useChat(chat);
+      await handleGenerationIntercept('normal', vi.fn());
+      await currentSummaryPromise();
+      await summarizeFloor(1);
+      await batchBackfill();
+      expect(client.requestViaMainApi).not.toHaveBeenCalled();
+      expect(chat[1].extra?.bbs_leaf).toBeUndefined();
+    },
+  );
+
+  it('skips partial streaming text but accepts the same floor once finished', async () => {
+    const chat = [message(true), message()];
+    useChat(chat);
+    const stream = { messageId: 1, isFinished: false };
+    Object.assign(context.getContext()!, { streamingProcessor: stream });
+    await summarizeFloor(1);
+    await batchBackfill();
+    expect(client.requestViaMainApi).not.toHaveBeenCalled();
+    stream.isFinished = true;
+    await summarizeFloor(1);
+    expect(chat[1].extra?.bbs_leaf?.text).toBe(summary.summary);
+  });
+
+  it.each(['regenerate', 'swipe', 'edit', 'edit user', 'change chat', 'omit', 'append'])(
+    'checks the original inputs before writing a response (%s)', async action => {
+      const chat = [message(true), message()];
+      useChat(chat);
+      vi.mocked(client.requestViaMainApi).mockImplementationOnce(async () => {
+        if (action === 'regenerate') chat[1] = message();
+        if (action === 'swipe') chat[1].swipe_id = 1;
+        if (action === 'edit') chat[1].mes = 'Different reply.';
+        if (action === 'edit user') chat[0].mes = 'Different question.';
+        if (action === 'change chat') context.getContext()!.getCurrentChatId = () => 'another-chat';
+        if (action === 'omit') chat[1].extra = { bbs_omit: true };
+        if (action === 'append') chat.push(message(true), message());
+        return JSON.stringify(summary);
+      });
+      await summarizeFloor(1);
+      expect(client.requestViaMainApi).toHaveBeenCalledOnce();
+      expect(chat[1].extra?.bbs_leaf?.text).toBe(action === 'append' ? summary.summary : undefined);
+    },
+  );
+
+  it.each(['success', 'failure'])('discards a stale batch without writing or retrying (%s)', async result => {
+    const chat = [message(true), message(), message(true), message()];
+    useChat(chat);
+    vi.mocked(client.requestViaMainApi).mockImplementationOnce(async () => {
+      chat[3] = message(false, { mes: 'A replacement.' });
+      if (result === 'failure') throw new Error('Interrupted request');
+      return JSON.stringify({ floors: [summary, summary] });
+    });
+    expect(await batchBackfill()).toMatchObject({ done: 0, cancelled: true });
+    expect(client.requestViaMainApi).toHaveBeenCalledOnce();
+    expect(chat.every(m => !m.extra?.bbs_leaf)).toBe(true);
   });
 });
 

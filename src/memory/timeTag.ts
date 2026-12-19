@@ -341,6 +341,12 @@ export function cleanBody(mes: string): string {
   return inlineTimeTags(clampToTimeTags(mes));
 }
 
+/** 摘要必须有角色正文，不能只剩 ST 流式占位符、时间锚点或前置用户消息。 */
+export function hasSummaryBody(mes: string): boolean {
+  const body = clampToTimeTags(mes).replace(RE_START, '').replace(RE_END, '').trim();
+  return body !== '' && body !== '...';
+}
+
 /**
  * 把正文里的时间标签转成可读内联文本(cleanBody 的最后一步)。
  * 时间标签 <bbs_start>…</bbs_start> 不在「整块删除」之列,但其尖括号形态对模型不友好,

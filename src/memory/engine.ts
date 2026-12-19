@@ -18,7 +18,7 @@ import { extractJsonObject } from './json';
 import { clearInjection, refreshInjection, renderHistoryNodes, selectHistoryNodesBefore } from './inject';
 import { buildBatchSummaryPrompt, buildBatchThinking, buildCharCardSystem, buildPersonaSystem, buildResummaryPrompt, buildSummaryPrompt, buildSummaryThinking, buildWorldInfoSystem, fmtItemLogInline, JAILBREAK_PROMPT, PRESET_TASK_FINAL, PRESET_TASK_SWITCH, RESUMMARY_THINKING_CHECKLIST, selectRecentResolvedPlans } from './prompts';
 import { resolvePresetSelection } from './presetMode';
-import { clampToTimeTags, cleanBody, parseTimeRange, syncTimeTagRegex, writeItemLogTag, writeVarLogTag } from './timeTag';
+import { clampToTimeTags, cleanBody, hasSummaryBody, parseTimeRange, syncTimeTagRegex, writeItemLogTag, writeVarLogTag } from './timeTag';
 import { renderSourceHints, type SourceExcerpt } from './sourceHints';
 import { memory, recomputeDerived, scheduleLeafFlush } from './store';
 import type { LeafExtra, SummaryDelta } from './types';
@@ -468,16 +468,27 @@ function importedHistoryCovers(floor: number): boolean {
   return floorInImportedRanges(floor, importedHistoryRanges());
 }
 
+function streamingFloor(): number {
+  const stream = getContext()?.streamingProcessor;
+  return stream && !stream.isFinished ? stream.messageId : -1;
+}
+
+/** 仅限制摘要，不改变界面锚点、保留窗口和楼层分界对 AI 消息的识别。 */
+function summaryReady(chat: STMessage[], floor: number, streaming = streamingFloor()): boolean {
+  return floor !== streaming && isAiFloor(chat[floor]) && hasSummaryBody(chat[floor].mes);
+}
+
 /**
- * 找出"待摘要"的 AI 楼层:AI 楼且没有有效叶子(无叶 / 陈旧)。由旧到新。
+ * 找出"待摘要"的 AI 楼层:已有正文且没有有效叶子(无叶 / 陈旧)。由旧到新。
  * 新消息、regenerate 新 swipe、编辑过的楼,都因 leafValid=false 自然落入。
  */
 export function pendingAiFloors(chat: STMessage[]): number[] {
   const out: number[] = [];
   const imported = importedHistoryRanges();
+  const streaming = streamingFloor();
   for (let i = 0; i < chat.length; i++) {
     if (floorInImportedRanges(i, imported)) continue;
-    if (isAiFloor(chat[i]) && !leafValid(chat[i])) out.push(i);
+    if (!leafValid(chat[i]) && summaryReady(chat, i, streaming)) out.push(i);
   }
   return out;
 }
@@ -499,16 +510,13 @@ export function holesExceptLast(chat: STMessage[]): number[] {
   return pendingAiFloors(chat).filter(i => i < lastAi);
 }
 
-/**
- * regenerate/swipe 只有在聊天末尾实际是 AI 楼时才代表“正在改写末楼”。
- * 若末尾是用户楼(例如失败后恢复生成),前一条 AI 已稳定,不能因为 type 字符串而跳过。
- */
-function shouldSkipLastAiForGeneration(chat: STMessage[], type: string | undefined): boolean {
-  if (type !== 'regenerate' && type !== 'swipe') return false;
+/** 只有后续玩家发言能确认末条 AI 已定稿。忽略番外和系统提示楼。 */
+function endsWithUserTurn(chat: STMessage[]): boolean {
   for (let i = chat.length - 1; i >= 0; i--) {
     const message = chat[i];
     if (!message || message.extra?.bbs_omit) continue;
-    return isAiFloor(message);
+    if (message.is_user) return true;
+    if (isAiFloor(message)) return false;
   }
   return false;
 }
@@ -548,13 +556,8 @@ export function openingPendingFloor(chat: STMessage[]): number {
  *  - >1 个 → 直接拦截,且不启动新的自动补摘;由用户自行选择逐楼补摘或批量补摘。
  * 拦截 = abort(true) + /sendas 插提示楼。
  *
- * 关键时序/口径(改前务必理解,否则极易复发并行 bug):
- *  1) type 口径必须与摘要触发(bindEngine 里 GENERATION_STARTED 监听器)一致——都放行
- *     continue/quiet/impersonate、都管 normal/regenerate/swipe。否则重生/翻页时「补摘」与「生成」会并行。
- *  2) GENERATION_STARTED(触发 maybeSummarizePrevAi)在 ST 中先于本拦截器 emit,且 maybeSummarizePrevAi
- *     到 runSummary 之间是同步代码、runSummary 同步置好 currentRun → 本拦截器跑时已能读到「在飞」信号。
- *  3) ST 会 await 本拦截器(script.js runGenerationInterceptors),故 await 能真正阻塞生成;
- *     且拦截器在 prompt 组装之前跑,摘要落盘后,后续组装阶段的注入自然带上新数据。
+ * ST 在发送玩家消息之后、组装提示词之前 await 本拦截器。这里可以等 MESSAGE_SENT
+ * 启动的摘要，也能在失败后重试生成时按当前聊天补摘。
  * 跟随「自动摘要」开关:关了则一并不拦。
  */
 export async function handleGenerationIntercept(
@@ -564,7 +567,6 @@ export async function handleGenerationIntercept(
   if (!engineActiveHere()) return false; // 排除角色/总开关关:不拦
   if (!apiSettings.autoSummaryEnabled) return false; // 自动摘要关 → 拦截一并关
   // 要产出新正文的生成才拦:normal(发消息)/regenerate(重新生成)/swipe(翻页)。
-  // 与摘要触发(GENERATION_STARTED 监听器)同口径,否则重生/翻页时「补摘」与「生成」会并行。
   // continue(续写)/quiet(安静)/impersonate(扮演)放行,不该被洞挡。
   if (type === 'continue' || type === 'quiet' || type === 'impersonate') return false;
 
@@ -573,7 +575,7 @@ export async function handleGenerationIntercept(
   if (!ctx.getCurrentChatId?.()) return false; // 欢迎页:无聊天不拦
   const chat = ctx.chat ?? [];
   normalizeBacklogNotices(chat); // 兼容升级前已存在但尚未标记的提示楼
-  const skipLastAi = shouldSkipLastAiForGeneration(chat, type);
+  const skipLastAi = !endsWithUserTurn(chat);
 
   // 开场白特判(不拦,只等):开场白无时间标签、又还没摘时,先摘它建立时间锚点,再放行首次生成。
   // 否则主模型与开场白摘要会各自凭空编一个开场时间,导致正文与摘要时间对不上(用户实测)。
@@ -594,7 +596,7 @@ export async function handleGenerationIntercept(
 
   let holes = holesExceptLast(chat);
   if (holes.length < 1) {
-    // 确保最新稳定 AI 楼已进入后台摘要;只有聊天末尾实际是 AI 时才跳过正在改写的末楼。
+    // 未收到下一条用户消息时，只补旧洞，不动末条 AI。
     // 通常事件监听器已经启动了它,busy 守卫会自动去重;这里是时序兜底。
     void maybeSummarizePrevAi(skipLastAi);
     return false;
@@ -651,6 +653,7 @@ export async function handleGenerationIntercept(
 
 /** 摘要后的统一收尾:同步滑动隐藏 + 刷新注入(自动隐藏已并入摘要流程,不再有独立开关) */
 async function afterSummaryHideAndInject(chat: STMessage[]): Promise<void> {
+  if (getContext()?.chat !== chat) return;
   await syncWindowHiddenState(chat);
   refreshInjection();
 }
@@ -1042,13 +1045,17 @@ async function sendAndParse<T>(
   messages: ChatMsg[],
   parse: (raw: string) => T,
   sendOpts?: SendOptions,
+  checkInputs?: () => void,
 ): Promise<T> {
   const maxRetries = Math.max(0, apiSettings.summaryMaxRetries | 0);
   let lastErr: unknown;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    checkInputs?.();
     try {
       return parse(await send(messages, sendOpts));
     } catch (e) {
+      // 楼段已失效时，不能把失败请求重试或回退到同一楼号的新消息上。
+      checkInputs?.();
       lastErr = e;
       if (attempt < maxRetries) {
         console.log(`[柏宝书] 第 ${attempt + 1} 次尝试失败,重试:`, e instanceof Error ? e.message : String(e));
@@ -1060,7 +1067,7 @@ async function sendAndParse<T>(
 
 /**
  * 单楼摘要。对外包一层,维护「当前在飞摘要」信号 currentRun,供生成拦截器 await(见 handleGenerationIntercept)。
- *  - currentRun 同步置为本次 promise → 拦截器在 GENERATION_STARTED(触发摘要)之后跑时已能读到它。
+ *  - currentRun 同步置为本次 promise → 拦截器在 MESSAGE_SENT 之后跑时已能读到它。
  *  - finally 里清回 null(只清自己,避免清掉后一次调用设的新 promise)。
  *  - 真正的请求/落盘在 runSummaryInner;它内部已 try/catch,promise 永不 reject → 拦截器 await 不会卡死。
  * 注:早退(busy/非 AI 楼等)也会经历「置 p → 立即 finally 清回 null」,只是 p 几乎瞬间 resolve,不构成有效在飞。
@@ -1114,6 +1121,30 @@ function floorTargets(chat: STMessage[], aiFloor: number, covered: Set<number>):
 /** 重摘已有叶子时只看目标楼之前的覆盖状态,避免旧叶子挡掉自己的前置用户消息。 */
 function coveredBeforeFloor(chat: STMessage[], floor: number): Set<number> {
   return coveredSet(chat.slice(0, Math.max(0, floor)));
+}
+
+class SummaryInputChanged extends Error {
+  constructor() {
+    super('聊天或待摘楼层已变化，已丢弃本次摘要。');
+  }
+}
+
+/** 楼号会被重生成复用，翻页和编辑又会原地改消息。只核对送摘楼段，允许末尾继续追加。 */
+function captureSummaryInputs(chat: STMessage[], targets: number[]) {
+  const chatId = getContext()?.getCurrentChatId();
+  const inputs = targets.map(i => {
+    const message = chat[i];
+    return { i, message, text: message.mes, swipe: message.swipe_id ?? 0, user: message.is_user };
+  });
+  return () => {
+    const ctx = getContext();
+    if (ctx?.chat !== chat || ctx.getCurrentChatId() !== chatId) throw new SummaryInputChanged();
+    const streaming = streamingFloor();
+    for (const { i, message, text, swipe, user } of inputs) {
+      if (i === streaming || chat[i] !== message || message.mes !== text || (message.swipe_id ?? 0) !== swipe
+        || message.is_user !== user || message.extra?.bbs_omit) throw new SummaryInputChanged();
+    }
+  };
 }
 
 /**
@@ -1200,6 +1231,7 @@ async function summarizeFloorWork(
 
   const covered = options.replaceLeaf ? coveredBeforeFloor(chat, aiFloor) : coveredSet(chat);
   const targets = floorTargets(chat, aiFloor, covered);
+  const checkInputs = captureSummaryInputs(chat, targets);
   const content = renderMessages(chat, targets, ctx.name1, ctx.name2);
 
   // 两端标签齐才算「有标签」,提示词据此免去 AI 算时间。
@@ -1287,8 +1319,9 @@ async function summarizeFloorWork(
       throw new Error(raw.trim() ? '摘要失败:AI道歉或掉格式' : '摘要失败:AI空回');
     }
     return { ...d, summary } as SummaryDelta & { summary: string };
-  }, sendOpts);
+  }, sendOpts, checkInputs);
 
+  checkInputs();
   applyLeafForFloor(chat, aiFloor, delta, stateBefore, options.replaceLeaf, knowledgeShown);
   engineState.lastRunAt = Date.now();
 
@@ -1311,7 +1344,7 @@ async function runSummaryInner(aiFloor: number, options: RunSummaryOptions = {})
   const ctx = getContext();
   if (!ctx) return;
   const chat = ctx.chat ?? [];
-  if (!isAiFloor(chat[aiFloor])) { console.log('[柏宝书] runSummary 早退:非 AI 楼', aiFloor); return; }
+  if (!summaryReady(chat, aiFloor)) return;
   if (options.replaceLeaf && getLeaf(chat[aiFloor]) !== options.replaceLeaf) {
     engineState.lastError = `重新摘要失败:楼层 #${aiFloor} 的原摘要已发生变化`;
     return;
@@ -1409,6 +1442,7 @@ async function summarizeBatchWork(
     segments.push(`━━ 第 ${idx + 1} 楼 ━━\n${renderMessages(chat, targets, ctx.name1, ctx.name2)}`);
   });
   const content = segments.join('\n\n');
+  const checkInputs = captureSummaryInputs(chat, allTargets);
 
   // 世界书按整块合并正文激活一次(省去逐楼激活);预设模式交给预设
   const worldInfo = sender.preset ? '' : await fetchWorldInfo(chat, allTargets, ctx.name1, ctx.name2);
@@ -1463,8 +1497,10 @@ async function summarizeBatchWork(
       throw new Error('批量摘要失败:有楼层缺 summary');
     }
     return cleaned as Array<SummaryDelta & { summary: string }>;
-  }, sendOpts);
+  }, sendOpts, checkInputs);
 
+  // 整块验证后再写第一楼，避免前半块已经落叶、后半块才发现换了回复。
+  checkInputs();
   // 逐楼落叶(块内顺序,严格按 block 升序)。批量只取 summary + 起止时间:
   // 显式剥掉 items/plans/location —— 这些跨多楼难保顺序正确(易致计划/时间错乱),
   // 即便 AI 不听话硬产了也丢弃。结构化数据交给后续正常的逐楼自动摘要。
@@ -1536,13 +1572,15 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
       try {
         await summarizeBatchWork(chat, block, sender);
       } catch (e) {
+        if (e instanceof SummaryInputChanged) throw e;
         // 整块失败(已含重试)→ 回退:逐楼单独摘。单楼也可能失败(写 lastError),失败楼留作待摘,不中断后续。
         console.log('[柏宝书] 批量块失败,回退逐楼:', e instanceof Error ? e.message : String(e));
         for (const f of block) {
-          if (!isAiFloor(chat[f]) || leafValid(chat[f])) continue; // 已被填或非 AI 楼:跳过
+          if (!summaryReady(chat, f) || leafValid(chat[f])) continue;
           try {
             await summarizeFloorWork(chat, f, sender);
           } catch (e2) {
+            if (e2 instanceof SummaryInputChanged) throw e2;
             engineState.lastError = e2 instanceof Error ? e2.message : String(e2);
           }
         }
@@ -1554,6 +1592,7 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
     // 连锁触发总结(可能跨多层),失败写 lastError 不影响已落叶子
     await checkResummary();
   } catch (e) {
+    if (e instanceof SummaryInputChanged) cancelled = true;
     engineState.lastError = e instanceof Error ? e.message : String(e);
   } finally {
     busy = false;
@@ -1947,8 +1986,8 @@ function reactToChatMutation(syncHidden = false): void {
 /**
  * 绑定事件。摘要触发规则:**只确保「上一条已定稿 AI 消息」有摘要**(单楼增量,非全量)。
  * 进入聊天 / 翻到没摘要的页,都不再自动立刻补摘。
- *  - USER_MESSAGE_RENDERED:发新消息 → 摘「上一条 AI」(skipLastAi=false)。
- *  - GENERATION_STARTED(regenerate/swipe):末尾 AI 正在被改写,跳过它 → 摘「之前那条 AI」(skipLastAi=true)。
+ *  - MESSAGE_SENT:新玩家消息追加到末尾 → 摘「上一条 AI」。
+ *  - 翻页、重新生成与积压补摘由生成拦截器按实际楼层处理。
  *  - MESSAGE_SWIPED / MESSAGE_EDITED:数据随消息跟随 → reactToChatMutation(清坏链+重算+刷新),不在此处生成。
  *  - MESSAGE_DELETED:同上,并同步一次滑动隐藏/取消隐藏。
  *  - CHAT_CHANGED:store 负责重载,这里刷新注入。
@@ -1962,28 +2001,14 @@ export function bindEngine(): void {
   normalizeBacklogNotices(ctx.chat ?? []);
   // 预设模式:主聊天让行的放开时机 + {{lastUserMessage}} 原始 handler(须在任何组装前记下)
   bindPresetAssemblyGuards();
-  console.log('[柏宝书] bindEngine 执行,监听', et.USER_MESSAGE_RENDERED, et.GENERATION_STARTED);
 
-  // 发新消息:此刻末尾 AI 是「上一条已定稿」的回复,从最早缺口开始顺序追赶到它。
-  es.on(et.USER_MESSAGE_RENDERED, () => {
-    console.log('[柏宝书] USER_MESSAGE_RENDERED → 摘上一条 AI');
+  // 重渲染旧消息也会触发 USER_MESSAGE_RENDERED；GENERATION_STARTED 甚至早于斜杠命令处理。
+  // 只接受真实追加的玩家发言，插入历史楼层不应使当前回复定稿。
+  es.on(et.MESSAGE_SENT, (id: number) => {
+    const chat = getContext()?.chat;
+    if (!chat || id !== chat.length - 1 || !chat[id]?.is_user || chat[id].extra?.bbs_omit) return;
     void maybeSummarizePrevAi(false);
   });
-
-  // 重新生成 / 翻页:聊天末尾实际是 AI 时才视为正在改写并跳过;
-  // 末尾是用户楼时(如失败后恢复生成),前一条 AI 已稳定,仍应正常补摘。
-  // ⚠️ 这里放行的 type(quiet/impersonate/continue)必须与 handleGenerationIntercept 第一道闸严格一致——
-  //    两者口径一旦不同步,重生/翻页会出现「补摘」与「正文生成」并行(见拦截器注释的「关键时序/口径」)。
-  if (et.GENERATION_STARTED) {
-    es.on(et.GENERATION_STARTED, (type?: string, _opts?: unknown, dryRun?: boolean) => {
-      if (dryRun) return;
-      if (type === 'quiet' || type === 'impersonate' || type === 'continue') return; // 非真实新回复
-      const chat = getContext()?.chat ?? [];
-      const skipLastAi = shouldSkipLastAiForGeneration(chat, type);
-      console.log('[柏宝书] GENERATION_STARTED → 自动摘要, type =', type, '| skipLastAi =', skipLastAi);
-      void maybeSummarizePrevAi(skipLastAi);
-    });
-  }
 
   // 以下三事件只让数据/UI 跟随,不主动生成摘要。
   if (et.MESSAGE_SWIPED) es.on(et.MESSAGE_SWIPED, () => reactToChatMutation());

@@ -49,6 +49,8 @@ export interface STCharacter {
 
 export interface STContext {
   chat: STMessage[];
+  /** 流式过程中 gen_finished 会逐帧更新，不能据它判断回复已完成。 */
+  streamingProcessor?: { messageId: number; isFinished: boolean } | null;
   chatMetadata: Record<string, unknown>;
   name1: string;
   name2: string;
