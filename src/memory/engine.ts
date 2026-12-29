@@ -430,8 +430,8 @@ export function isRealAiReply(m: STMessage | undefined): boolean {
 }
 
 /**
- * 求「保留窗口」的起点索引:从这条消息起(含)都发全文,之前的可摘要/隐藏。
- * 对齐 Horae 的 _resolveAutoSummaryKeepStart——keepRecent 现在数的是 **AI 消息条数**。
+ * 求「严格保留窗口」的起点索引:倒数第 keepRecent 个 AI 楼的索引(用于新对话携带、压缩基线等严格截断)。
+ * 对齐 Horae 的 _resolveAutoSummaryKeepStart——keepRecent 数的是 **AI 消息条数**。
  *   - 无 AI 楼 → 0(不隐藏)
  *   - keep<=0 → chat.length(全部可摘要)
  *   - AI 楼数 <= keep → 0(全保留)
@@ -447,6 +447,48 @@ export function resolveKeepStart(chat: STMessage[]): number {
   if (keep <= 0) return chat.length;
   if (aiIdx.length <= keep) return 0;
   return aiIdx[aiIdx.length - keep];
+}
+
+/**
+ * 求当前实际「正在发全文」的窗口起点(含缓存友好模式的双水位滞回):
+ *  - 传统模式或 cacheWindowStep <= 0:等同于 resolveKeepStart(chat)(逐楼滑动)。
+ *  - 缓存友好模式(cacheWindowStep > 0):
+ *    以「当前尚未被本插件隐藏的最早 AI 楼」作为既有窗口边界(无隐藏则从第 0 条 AI 开始)。
+ *    统计从该边界起到末尾的可见 AI 楼数:
+ *      · < keepRecent + cacheWindowStep → 维持既有边界不动(纯 append-only 蓄水期,不切窗、不改顶部摘要);
+ *      · >= keepRecent + cacheWindowStep → 一次性回落到 resolveKeepStart(chat)(批量隐藏 cacheWindowStep 条旧 AI)。
+ *    若既有边界已经晚于 strictStart(例如用户调大了 keepRecent 或删了末尾楼),立刻回退到 strictStart 取消隐藏。
+ */
+export function resolveActiveWindowStart(chat: STMessage[]): number {
+  const strictStart = resolveKeepStart(chat);
+  const step = Math.max(0, Math.floor(apiSettings.cacheWindowStep || 0));
+  if (!apiSettings.cacheFriendlyMode || step <= 0) return strictStart;
+
+  const keep = Math.max(0, apiSettings.keepRecent);
+  if (keep <= 0) return strictStart;
+
+  const imported = importedHistoryRanges();
+  const aiIdx: number[] = [];
+  for (let i = 0; i < chat.length; i++) {
+    if (floorInImportedRanges(i, imported)) continue;
+    if (isAiFloor(chat[i])) aiIdx.push(i);
+  }
+  if (aiIdx.length <= keep) return 0;
+
+  // 找最早的「未被本插件隐藏」AI 楼作为当前蓄水窗口起点(若全被隐藏则退回 strictStart)
+  const firstVisiblePos = aiIdx.findIndex(idx => !(chat[idx]?.extra?.bbs_hidden && chat[idx]?.is_system === true));
+  if (firstVisiblePos < 0) return strictStart;
+
+  const currentStart = firstVisiblePos === 0 ? 0 : aiIdx[firstVisiblePos];
+  // 既有边界比严格下限更靠后(如用户增大了 keepRecent 或删了消息)→ 立即回退取消多余隐藏
+  if (currentStart > strictStart) return strictStart;
+
+  const visibleAiCount = aiIdx.length - firstVisiblePos;
+  // 尚未触达高水位(keep + step)→ 保持当前边界不动,避免逐轮改写前缀击穿 Prompt Cache
+  if (visibleAiCount < keep + step) return currentStart;
+
+  // 触达高水位 → 批量回落到低水位 strictStart
+  return strictStart;
 }
 
 /** 当前森林里的导入历史覆盖范围。节点即使已被更高层总结收纳,其接管范围仍然有效。 */
@@ -878,7 +920,7 @@ export function coalesceRanges(indices: number[]): Array<[number, number]> {
  * 只隐藏已被摘要覆盖的,绝不制造信息黑洞。
  */
 async function syncWindowHiddenState(chat: STMessage[]): Promise<void> {
-  const keepStart = resolveKeepStart(chat);
+  const keepStart = resolveActiveWindowStart(chat);
   const covered = coveredSet(chat);
   const imported = importedHistoryRanges();
   const ctx = getContext();
@@ -1169,13 +1211,13 @@ function applyLeafForFloor(
   // 叶子正文/摘要已变 → 召回读到的向量内容会变,立即失效召回缓存(防重生成/翻页复用旧召回)。
   invalidateRecallCache();
 
-  if (!apiSettings.summaryOnlyMode) {
-    // 把本楼物品净变动写进正文 </bbs_end> 之后(<bbs_items> 旁注,正则隐藏、不进副API摘要)。
-    // 用 stateBefore.items(本楼之前的物品)作基准算 from→to;无变动则只清旧块。
+  if (!apiSettings.summaryOnlyMode && !apiSettings.cacheFriendlyMode) {
+    // 传统模式:把本楼物品/变量净变动写进正文 </bbs_end> 之后(<bbs_items>/<bbs_vars> 旁注,
+    // 正则隐藏、不进副API摘要),窗口内全文楼层天然可见、滚出窗口自然消失。
+    // 缓存友好模式跳过回写历史正文(避免事后篡改已发送给主模型的消息前缀击穿缓存),
+    // 改为在底部 D0 状态块汇总近期变动(见 inject.ts)。
     const changes = itemChangesOf(storedDelta, stateBefore.items, timeEnd || timeStart || '');
     let mes = writeItemLogTag(chat[aiFloor].mes, fmtItemLogInline(changes));
-    // 自定义变量净变动同样写进正文 <bbs_vars>(紧随物品块,正则隐藏、不进副API摘要),
-    // 让窗口内全文楼层的主模型看到「本楼已改过这些变量」,防重复改(与物品旁注同机制)。
     mes = writeVarLogTag(mes, fmtVarOpsInline(storedDelta.varOps));
     setMessageText(chat[aiFloor], mes);
   }
@@ -1258,12 +1300,14 @@ async function summarizeFloorWork(
   const checklist = buildSummaryThinking(ctx.name1, !!knowledgeShown);
   let messages: ChatMsg[] = [];
   const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  // 按变化频率由静到动排列 system:破限 → 固定摘要规范 → 角色卡/人设 → 动态激活的世界书。
+  // 把大段跨轮不变的 prompt.system 放在每轮扫描变动的世界书之前,提高副 API 的前缀缓存命中率。
   if (jb) messages.push({ role: 'system', content: jb });
+  // 自定义模板已自带全部补充段时 system 为空;空内容消息部分接口会拒收
+  if (prompt.system) messages.push({ role: 'system', content: prompt.system });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
   if (worldInfo) messages.push({ role: 'system', content: buildWorldInfoSystem(worldInfo) });
-  // 自定义模板已自带全部补充段时 system 为空;空内容消息部分接口会拒收
-  if (prompt.system) messages.push({ role: 'system', content: prompt.system });
   messages.push(
     { role: 'user', content: prompt.user },
     { role: 'system', content: checklist },
@@ -1428,12 +1472,13 @@ async function summarizeBatchWork(
   const checklist = buildBatchThinking(block.length);
   let messages: ChatMsg[] = [];
   const jb = sender.preset ? '' : apiSettings.prompts.jailbreak.trim() || JAILBREAK_PROMPT;
+  // 同单楼摘要:固定规则与静态设定前置,动态激活的世界书放后,吃副 API 前缀缓存
   if (jb) messages.push({ role: 'system', content: jb });
+  messages.push({ role: 'system', content: prompt.system });
   if (charCard) messages.push({ role: 'system', content: buildCharCardSystem(charCard) });
   if (persona) messages.push({ role: 'system', content: buildPersonaSystem(persona) });
   if (worldInfo) messages.push({ role: 'system', content: buildWorldInfoSystem(worldInfo) });
   messages.push(
-    { role: 'system', content: prompt.system },
     { role: 'user', content: prompt.user },
     { role: 'system', content: checklist },
   );
@@ -2035,6 +2080,12 @@ export function bindEngine(): void {
   // 仅摘要模式切换后立即刷新持久化的 ST 提示槽;正文中的既有旁注不主动清理。
   watch(
     () => apiSettings.summaryOnlyMode,
+    () => refreshInjection(),
+  );
+
+  // 缓存友好模式 / 批式隐藏步长切换后立即刷新提示槽(含静态规则槽、D0 状态槽与历史摘要格式)。
+  watch(
+    () => [apiSettings.cacheFriendlyMode, apiSettings.cacheWindowStep] as const,
     () => refreshInjection(),
   );
 }

@@ -372,6 +372,28 @@ export function relativeTimeLabel(eventTime?: string, nowTime?: string): string 
   return `${years}年后`;
 }
 
+/**
+ * 生成状态块底部的极短日期参照行(如「日期参照: 今天=1988/9/30(周五) | 昨天=1988/9/29(周四) | 前天=1988/9/28(周三)」)。
+ *
+ * 缓存友好模式下,顶部历史摘要不再动态拼写「今天/昨天/前天」等会随跨天整体改写前缀的相对时间,
+ * 改为只在底部易变状态块附这一行锚点,让主模型自行对照历史摘要里的绝对日期判断时间距离。
+ * 仅在纯公历带年份时产出(与 weekdayLabel 同门槛);架空/古风/无年份返回空串。
+ */
+export function buildDateAnchorLine(nowTime?: string): string {
+  const s = nowTime?.trim();
+  if (!s) return '';
+  const d = parseStoryDate(s);
+  if (!d || d.type !== 'standard' || d.year == null || d.calendarPrefix) return '';
+  const base = new Date(0);
+  base.setFullYear(d.year, (d.month ?? 1) - 1, d.day ?? 1);
+  const fmt = (offsetDays: number): string => {
+    const t = new Date(base.getTime());
+    t.setDate(t.getDate() - offsetDays);
+    return `${t.getFullYear()}/${t.getMonth() + 1}/${t.getDate()}(周${WEEKDAY_NAMES[t.getDay()]})`;
+  };
+  return `日期参照: 今天=${fmt(0)} | 昨天=${fmt(1)} | 前天=${fmt(2)}`;
+}
+
 /* ============ 年龄推算(锚点制) ============ */
 
 /**

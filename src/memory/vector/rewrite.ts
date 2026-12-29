@@ -18,7 +18,7 @@ import { getContext } from '@/st/context';
 import { GENERATE_URL } from '@/api/client';
 import { apiSettings, resolveVectorModel } from '@/api/settings';
 import { deriveMemory, getLeaf, leafValid } from '../apply';
-import { resolveKeepStart } from '../engine';
+import { resolveActiveWindowStart } from '../engine';
 import { renderHistoryNodes, selectHistoryNodesBefore } from '../inject';
 import { fmtItems, fmtNpcs, fmtPlans, fmtProtagonist, JAILBREAK_PROMPT, QUERY_REWRITE_SYSTEM, QUERY_REWRITE_TAIL } from '../prompts';
 import { memory } from '../store';
@@ -95,7 +95,7 @@ function findSnapshotCut(chat: STMessage[], windowStart: number): number {
  *    保持中间无 system,从而兼容「system 只能在开头」的渠道。
  */
 function buildMessages(chat: STMessage[]): ChatMsg[] {
-  const windowStart = resolveKeepStart(chat);
+  const windowStart = resolveActiveWindowStart(chat);
   const cut = findSnapshotCut(chat, windowStart);
 
   // 开头唯一 system:破限(NVWA 核心)+ 系统提示词 +(可选)历史剧情摘要,合并为一条,
@@ -119,9 +119,12 @@ function buildMessages(chat: STMessage[]): ChatMsg[] {
     convo.push({ role: m.is_user ? 'user' : 'assistant', content: text, index: i });
   }
 
-  // 状态快照:拼进对话消息正文(不独立成 system)。语义 = 截止 cut(第一个无叶子楼)之前的确凿状态。
+  // 状态快照:
+  //  - 缓存友好模式:统一沉到最后一条收尾 user 消息里,不修改中间已发送过的窗口对话正文,
+  //    使整段「system + 窗口对话」跨轮 append-only 吃满重写模型的前缀缓存;
+  //  - 传统模式:拼进 cut 点前一条对话正文,不独立成 system。
   const snapshot = buildStateSnapshot(chat, cut);
-  if (snapshot) {
+  if (snapshot && !apiSettings.cacheFriendlyMode) {
     if (!convo.length) {
       // 窗口无可用对话消息 → 兜底放一条 user 承载(仍非 system)
       messages.push({ role: 'user', content: snapshot });
@@ -144,8 +147,11 @@ function buildMessages(chat: STMessage[]): ChatMsg[] {
 
   for (const c of convo) messages.push({ role: c.role, content: c.content });
 
-  // 收尾提示词
-  messages.push({ role: 'user', content: QUERY_REWRITE_TAIL });
+  // 收尾提示词(缓存友好模式顺带承载易变状态快照)
+  const tailContent = snapshot && apiSettings.cacheFriendlyMode
+    ? `${snapshot}\n\n${QUERY_REWRITE_TAIL}`
+    : QUERY_REWRITE_TAIL;
+  messages.push({ role: 'user', content: tailContent });
   return messages;
 }
 

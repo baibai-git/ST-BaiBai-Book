@@ -1,6 +1,7 @@
 import { hydrateSettings } from '@/api/settings';
 import { holdPresetAssemblyForMainPrompt, releaseMainPromptHold } from '@/api/client';
 import { bindEngine, handleGenerationIntercept } from '@/memory/engine';
+import { bindPromptCacheDiag } from '@/memory/cacheDiag';
 import { runVectorRecall, shouldRecallForType } from '@/memory/vector/recall';
 import { refreshInjection } from '@/memory/inject';
 import { syncTimeTagRegex } from '@/memory/timeTag';
@@ -143,6 +144,8 @@ function bindMemoryWhenReady(attempt = 0) {
       // 公共读取接口不依赖记忆引擎开关；聊天载入后立即暴露，供其它插件/脚本读取。
       void registerPublicInterface();
       bindEngine();
+      // 主对话 Prompt 前缀缓存命中率诊断(纯只读旁观,不修改提示词)
+      bindPromptCacheDiag();
       // 时间标签:按开关注册/移除 ST 隐藏正则(幂等;开关变化的后续同步在 bindEngine 的 watch 里)
       syncTimeTagRegex();
       // 首屏:把当前聊天已有的记忆挂上注入

@@ -22,6 +22,12 @@ import { TIME_TAG_PROMPT } from '@/memory/timeTag';
 import { clearVectorIndex, syncVectorIndex } from '@/memory/vector';
 import { resetVectorStoreProbe, vectorBackendKind } from '@/memory/vector/store';
 import { checkForUpdate, performUpdate, updateState } from '@/memory/update';
+import {
+  formatPromptCacheDiagReport,
+  promptCacheDiag,
+  refreshCacheAudit,
+  resetPromptCacheDiag,
+} from '@/memory/cacheDiag';
 import { recallDebug } from '@/memory/vector/debug';
 import { computeCarryoverPlan, createNewChatWithCarryover, type CarryoverPlan } from '@/memory/carryover';
 import { computeMigrationPlan, runHoraeMigration, type MigrationPlan } from '@/memory/migrate';
@@ -56,6 +62,66 @@ const VERBOSITY_OPTIONS: { value: Verbosity; label: string }[] = [
   { value: 'detailed', label: '详细' },
   { value: 'concise', label: '精简' },
 ];
+
+const cacheDiagExpanded = ref(false);
+const cacheAuditShowLow = ref(false);
+const visibleCacheInterferences = computed(() =>
+  cacheAuditShowLow.value
+    ? promptCacheDiag.interferences
+    : promptCacheDiag.interferences.filter(item => item.severity !== 'low'),
+);
+const lowCacheInterferenceCount = computed(
+  () => promptCacheDiag.interferences.filter(item => item.severity === 'low').length,
+);
+function runCacheAuditNow() {
+  const list = refreshCacheAudit();
+  const hi = list.filter(x => x.severity === 'high').length;
+  const med = list.filter(x => x.severity === 'medium').length;
+  if (hi > 0) toast(`检测到 ${hi} 项高危缓存干扰，请查看下方关闭建议`, 'warning');
+  else if (med > 0) toast(`未发现高危项，检测到 ${med} 项潜在干扰`, 'info');
+  else toast('未检测到破坏前缀缓存的正则或脚本', 'success');
+}
+onMounted(() => {
+  refreshCacheAudit();
+});
+function copyViaTextarea(text: string): boolean {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', 'true');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+async function copyCacheDiagReport() {
+  const text = formatPromptCacheDiagReport();
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+      toast('已复制前缀缓存诊断报告', 'success');
+      return;
+    }
+  } catch {
+    // 非 HTTPS / 局域网 HTTP 手机浏览器会拒绝 clipboard API，走下面的降级复制
+  }
+  if (copyViaTextarea(text)) {
+    toast('已复制前缀缓存诊断报告', 'success');
+  } else {
+    cacheDiagExpanded.value = true;
+    toast('浏览器限制自动复制，已展开全文可直接长按选取', 'warning');
+  }
+}
 
 /** 任务指派下拉:空串 = 跟随主 API,其余为副渠道 id(未命名渠道给个占位名,免空白选项) */
 const channelOptions = computed(() => [
@@ -1049,7 +1115,151 @@ function exportPublicApiDocument() {
           <span class="bbs-field-label">保留最近 AI 消息数</span>
           <input v-model.number="apiSettings.keepRecent" class="bbs-input bbs-num" type="number" min="0" />
         </label>
-        <p class="bbs-field-hint">保留多少条 AI 消息发送全文,超出部分自动隐藏并发送摘要。</p>
+        <p class="bbs-field-hint">保留多少条 AI 消息发送全文(也是缓存友好模式下批量隐藏后的保留下限)。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">缓存友好模式（省费提速）</span>
+          <input v-model="apiSettings.cacheFriendlyMode" type="checkbox" class="bbs-checkbox" />
+        </label>
+        <p class="bbs-field-hint">
+          提升主对话 LLM Prompt Caching（前缀缓存）命中率：窗口按步长批量隐藏、顶部历史摘要去除跨天改写的相对时间（改为底部日期对照）、不再向历史正文回写物品/变量旁注、状态块固定沉底 D0 并将完整时间标签规则上移到顶部静态区。
+        </p>
+
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">批量隐藏步长（缓存窗口）</span>
+          <input
+            v-model.number="apiSettings.cacheWindowStep"
+            class="bbs-input bbs-num"
+            type="number"
+            min="0"
+            :disabled="!apiSettings.cacheFriendlyMode"
+          />
+        </label>
+        <p class="bbs-field-hint">
+          缓存友好模式生效。可见 AI 消息从「保留数」自然增长到「保留数 + 步长」期间不切窗、不改顶部历史摘要（前缀纯追加，吃满缓存）；触顶后一次性批量隐藏最旧的「步长」条。默认 8（0 = 退回逐楼隐藏）。
+        </p>
+
+        <div class="bbs-cache-diag">
+          <div class="bbs-cache-diag-head">
+            <span>
+              前缀缓存实测
+              <template v-if="promptCacheDiag.sampleCount > 0">（第 {{ promptCacheDiag.sampleCount }} 轮）</template>
+            </span>
+            <div class="bbs-cache-diag-actions">
+              <button type="button" class="bbs-btn-xs" @click="runCacheAuditNow">
+                扫描干扰
+              </button>
+              <button
+                v-if="promptCacheDiag.sampleCount > 0"
+                type="button"
+                class="bbs-btn-xs"
+                @click="cacheDiagExpanded = !cacheDiagExpanded"
+              >
+                {{ cacheDiagExpanded ? '收起' : '详情' }}
+              </button>
+              <button
+                v-if="promptCacheDiag.sampleCount > 0"
+                type="button"
+                class="bbs-btn-xs"
+                @click="copyCacheDiagReport"
+              >
+                复制
+              </button>
+              <button
+                v-if="promptCacheDiag.sampleCount > 0"
+                type="button"
+                class="bbs-btn-xs"
+                @click="resetPromptCacheDiag"
+              >
+                重置
+              </button>
+            </div>
+          </div>
+          <p v-if="promptCacheDiag.sampleCount === 0" class="bbs-field-hint">
+            等待主对话生成采样（发送两轮消息后自动对比前后两轮实际发给主模型的 Prompt 前缀，找出第一处导致缓存失效的变化点）。
+          </p>
+          <template v-else-if="promptCacheDiag.lastSample?.hitRatePercent !== null">
+            <p class="bbs-field-hint">
+              估算前缀命中 <strong>{{ promptCacheDiag.lastSample?.hitRatePercent }}%</strong>
+              （{{ promptCacheDiag.lastSample?.sharedPrefixChars }} / {{ promptCacheDiag.lastSample?.totalChars }} 字符）
+            </p>
+            <p class="bbs-field-hint">
+              首次分叉：<strong>msg#{{ promptCacheDiag.lastSample?.firstDiffMsgIndex }} ({{ promptCacheDiag.lastSample?.firstDiffRole }})</strong>
+              @偏移 {{ promptCacheDiag.lastSample?.firstDiffOffset }}
+            </p>
+            <p v-if="promptCacheDiag.lastSample?.firstDiffMsgHead" class="bbs-field-hint">
+              分叉消息开头：{{ promptCacheDiag.lastSample?.firstDiffMsgHead }}
+            </p>
+            <p class="bbs-field-hint bbs-cache-diff-line">
+              <span>上轮：</span>{{ promptCacheDiag.lastSample?.prevDiffSnippet }}
+            </p>
+            <p class="bbs-field-hint bbs-cache-diff-line">
+              <span>本轮：</span>{{ promptCacheDiag.lastSample?.firstDiffSnippet }}
+            </p>
+          </template>
+          <p v-else class="bbs-field-hint">
+            首轮已建立基线（{{ promptCacheDiag.lastSample?.messageCount }} 条消息，{{ promptCacheDiag.lastSample?.totalChars }} 字符），再发一轮即可显示估算前缀命中率与首次分叉位置。
+          </p>
+
+          <!-- 自动巡检到的外部正则 / 酒馆助手脚本 / 预设条目干扰清单 -->
+          <div class="bbs-cache-audit">
+            <div class="bbs-cache-audit-head">
+              <span>
+                缓存干扰体检
+                <template v-if="visibleCacheInterferences.length > 0">
+                  （发现 {{ visibleCacheInterferences.length }} 项）
+                </template>
+                <template v-else>（未发现明显干扰）</template>
+              </span>
+              <button
+                v-if="lowCacheInterferenceCount > 0"
+                type="button"
+                class="bbs-btn-xs"
+                @click="cacheAuditShowLow = !cacheAuditShowLow"
+              >
+                {{ cacheAuditShowLow ? '隐藏低危' : `含 ${lowCacheInterferenceCount} 项低危` }}
+              </button>
+            </div>
+            <div v-if="visibleCacheInterferences.length > 0" class="bbs-cache-audit-list">
+              <div
+                v-for="item in visibleCacheInterferences"
+                :key="item.id"
+                class="bbs-cache-audit-item"
+                :class="`is-${item.severity}`"
+              >
+                <div class="bbs-cache-audit-title">
+                  <span class="bbs-cache-badge" :class="`is-${item.severity}`">
+                    {{ item.severity === 'high' ? '高危' : item.severity === 'medium' ? '中危' : '低危' }}
+                  </span>
+                  <span class="bbs-cache-audit-scope">{{ item.scope }}</span>
+                  <strong class="bbs-cache-audit-name">{{ item.name }}</strong>
+                </div>
+                <p v-if="item.evidence" class="bbs-cache-audit-evidence">实证：{{ item.evidence }}</p>
+                <p class="bbs-cache-audit-desc">{{ item.reason }}</p>
+                <p class="bbs-cache-audit-tip">建议：{{ item.suggestion }}</p>
+              </div>
+            </div>
+          </div>
+
+          <div v-if="cacheDiagExpanded && promptCacheDiag.lastSample?.messageSummary?.length" class="bbs-cache-msg-list">
+            <div
+              v-for="m in promptCacheDiag.lastSample.messageSummary"
+              :key="m.index"
+              class="bbs-cache-msg-item"
+              :class="{ 'is-matched': m.matched, 'is-diff': m.index === promptCacheDiag.lastSample?.firstDiffMsgIndex }"
+            >
+              <span class="bbs-cache-msg-tag">{{ m.matched ? '✓' : (m.index === promptCacheDiag.lastSample?.firstDiffMsgIndex ? '✗' : '·') }} #{{ m.index }} {{ m.role }} ({{ m.chars }}字)</span>
+              <span class="bbs-cache-msg-head">{{ m.head }}</span>
+            </div>
+            <textarea
+              class="bbs-cache-report-box"
+              readonly
+              rows="6"
+              :value="formatPromptCacheDiagReport()"
+              @focus="($event.target as HTMLTextAreaElement)?.select?.()"
+            ></textarea>
+          </div>
+        </div>
         <label class="bbs-num-row">
           <span class="bbs-field-label">每次总结 AI 消息数</span>
           <input v-model.number="apiSettings.leafBatchThreshold" class="bbs-input bbs-num" type="number" min="0" />
@@ -1467,7 +1677,7 @@ function exportPublicApiDocument() {
               :disabled="!apiSettings.vector.enabled"
             />
           </label>
-          <p class="bbs-field-hint">召回内容注入到聊天中的深度。0 = D0,最贴近最新用户输入;数字越大越靠前。</p>
+          <p class="bbs-field-hint">召回内容注入到聊天中的深度。0 = D0,最贴近最新用户输入（推荐保持 0，避免每轮变动的召回文本插在对话前部击穿 Prompt 缓存）；数字越大越靠前。</p>
 
           <label class="bbs-num-row">
             <span class="bbs-field-label">Rerank 候选数</span>
@@ -3260,6 +3470,180 @@ function exportPublicApiDocument() {
 .bbs-exclude-count {
   font-size: 12px;
   color: var(--bbs-ink-muted);
+}
+
+/* 前缀缓存诊断卡片 */
+.bbs-cache-diag {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: var(--bbs-radius-sm);
+  border: 1px solid var(--bbs-line);
+  background: var(--bbs-surface-2);
+}
+.bbs-cache-diag-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--bbs-ink);
+  margin-bottom: 4px;
+}
+.bbs-cache-diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.bbs-cache-diff-line {
+  word-break: break-all;
+}
+.bbs-cache-diff-line > span {
+  font-weight: 500;
+  color: var(--bbs-ink);
+}
+.bbs-cache-msg-list {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--bbs-line);
+  max-height: 220px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.bbs-cache-msg-item {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--bbs-ink-muted);
+  display: flex;
+  flex-direction: column;
+  padding: 3px 5px;
+  border-radius: var(--bbs-radius-sm);
+}
+.bbs-cache-msg-item.is-matched {
+  color: var(--bbs-ink);
+}
+.bbs-cache-msg-item.is-diff {
+  background: oklch(0.65 0.16 25 / 0.14);
+  color: var(--bbs-ink);
+}
+.bbs-cache-msg-tag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-weight: 600;
+}
+.bbs-cache-msg-head {
+  word-break: break-all;
+  opacity: 0.9;
+}
+.bbs-cache-report-box {
+  margin-top: 6px;
+  width: 100%;
+  box-sizing: border-box;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  padding: 6px;
+  border-radius: var(--bbs-radius-sm);
+  border: 1px solid var(--bbs-line);
+  background: var(--bbs-surface);
+  color: var(--bbs-ink);
+  resize: vertical;
+}
+.bbs-cache-audit {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--bbs-line);
+}
+.bbs-cache-audit-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--bbs-ink);
+}
+.bbs-cache-audit-list {
+  margin-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bbs-cache-audit-item {
+  padding: 7px 8px;
+  border-radius: var(--bbs-radius-sm);
+  border: 1px solid var(--bbs-line);
+  background: var(--bbs-surface);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.bbs-cache-audit-item.is-high {
+  border-color: oklch(0.62 0.18 25 / 0.55);
+}
+.bbs-cache-audit-item.is-medium {
+  border-color: oklch(0.72 0.14 75 / 0.55);
+}
+.bbs-cache-audit-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 3px;
+}
+.bbs-cache-badge {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+.bbs-cache-badge.is-high {
+  background: oklch(0.62 0.18 25 / 0.16);
+  color: oklch(0.55 0.18 25);
+}
+.bbs-cache-badge.is-medium {
+  background: oklch(0.72 0.14 75 / 0.18);
+  color: oklch(0.55 0.13 70);
+}
+.bbs-cache-badge.is-low {
+  background: var(--bbs-surface-2);
+  color: var(--bbs-ink-muted);
+}
+.bbs-cache-audit-scope {
+  font-size: 11px;
+  color: var(--bbs-ink-muted);
+}
+.bbs-cache-audit-name {
+  color: var(--bbs-ink);
+  word-break: break-word;
+}
+.bbs-cache-audit-evidence {
+  margin: 2px 0;
+  color: oklch(0.55 0.18 25);
+  font-weight: 500;
+}
+.bbs-cache-audit-desc {
+  margin: 2px 0;
+  color: var(--bbs-ink-muted);
+}
+.bbs-cache-audit-tip {
+  margin: 2px 0 0;
+  color: var(--bbs-ink);
+}
+.bbs-btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+  border-radius: var(--bbs-radius-sm);
+  border: 1px solid var(--bbs-line);
+  background: var(--bbs-surface);
+  color: var(--bbs-ink-muted);
+  cursor: pointer;
+}
+.bbs-btn-xs:hover {
+  color: var(--bbs-ink);
+  border-color: var(--bbs-accent);
 }
 
 /* ============ 移动端:折叠区内部正文整体收一号,与窄屏标题节奏统一 ============ */

@@ -23,7 +23,7 @@ import { embedTexts, encodeFloat32Base64, rerankDocuments } from './embed';
 import { rewriteQuery } from './rewrite';
 import { ensureRecallIndex } from './index';
 import { currentBundleHashes, currentChatId, currentChatScope, currentVectorDb, recallScopes } from './scope';
-import { isAiFloor, resolveKeepStart } from '../engine';
+import { isAiFloor, resolveActiveWindowStart } from '../engine';
 import { cleanBody, compactTimeLabel, latestStoryTime, splitTimeLabel } from '../timeTag';
 import { relativeTimeLabel } from '../timeRel';
 import { normalizeRecallInjectionDepth } from './depth';
@@ -67,7 +67,7 @@ function sourceLabel(hit: VecHit, selfScope: string | null): string {
 
 /** 当前保留窗口内、已发全文的叶子 id(召回要排除它们,避免与全文重复)。 */
 function windowLeafIds(chat: STMessage[]): string[] {
-  const keepStart = resolveKeepStart(chat);
+  const keepStart = resolveActiveWindowStart(chat);
   const ids: string[] = [];
   for (let i = keepStart; i < chat.length; i++) {
     if (chat[i]?.extra?.bbs_omit) continue;
@@ -86,14 +86,14 @@ function aiFloorCount(chat: STMessage[]): number {
 /**
  * 本回合是否值得跑召回。带数据建新对话的旧档(bundle)始终值得召回——里面是当前聊天没有的旧记忆,
  * 不受任何阈值限制,直接放行。无 bundle 时才看本聊天是否有「窗口外」可召的旧楼:
- *  - resolveKeepStart===0:没有任何 AI 楼被推出滑动窗口,全在窗口内全文发送,
+ *  - resolveActiveWindowStart===0:没有任何 AI 楼被推出当前实际可见窗口,全在窗口内全文发送,
  *    召回的旧楼都会被 windowLeafIds 排除掉,纯属浪费(重写+embed+search+rerank 的额度与延迟)→ 跳过。
  *  - AI 楼数 < minAiFloors(用户设的起召门槛):早期剧情旧记忆少,用户嫌没必要 → 跳过。
  * 任一跳过条件命中即返回 false;否则 true。
  */
 function recallWorthRunning(chat: STMessage[]): boolean {
   if (currentBundleHashes().length > 0) return true; // 旧档无条件召回
-  if (resolveKeepStart(chat) === 0) return false; // 全在窗口内,无窗口外旧楼可召
+  if (resolveActiveWindowStart(chat) === 0) return false; // 全在当前可见窗口内,无窗口外旧楼可召
   const min = Math.max(0, apiSettings.vector.recall.minAiFloors);
   if (min > 0 && aiFloorCount(chat) < min) return false; // 未达用户起召门槛
   return true;

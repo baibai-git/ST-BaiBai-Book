@@ -69,6 +69,10 @@ ${RULE_COMPLETE_TIME_ANCHOR}
 
 ${LEDGER_PROTOCOL}`;
 
+/** 缓存友好模式下的 D0 极短提醒:长规则已上移至顶部静态区(D10000),D0 只留一行防遗忘,最小化易变尾长。 */
+export const TIME_TAG_SHORT_REMINDER =
+  `【输出提醒】正文最前与最后仍须按顶部规则包裹完整 <${START_TAG}>…</${START_TAG}> 与 <${END_TAG}>…</${END_TAG}> 时间标签(现代题材必含完整年份),不要在正文输出私密简报。`;
+
 /** 当前生效的固定提示词(用户自定义优先,空则用内置默认)。 */
 export function timeTagPrompt(): string {
   const custom = apiSettings.prompts.timeTag.trim();

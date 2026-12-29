@@ -13,24 +13,41 @@
 import { apiSettings, engineActiveHere } from '@/api/settings';
 import type { STMessage } from '@/st/context';
 import { getContext } from '@/st/context';
-import { buildSceneLocationIndex, classifyNpcPresence, findCurrentSceneId, getLeaf, itemReachableAtScene, leafValid } from './apply';
-import { fmtItems, fmtPlans, fmtResolvedPlans, renderVarsState, selectRecentResolvedPlans, MEMORY_BRIEFING_NOTE, MEMORY_BRIEFING_END } from './prompts';
+import { buildSceneLocationIndex, classifyNpcPresence, findCurrentSceneId, fmtVarOpsInline, getLeaf, itemReachableAtScene, leafValid } from './apply';
+import { fmtItemLog, fmtItems, fmtPlans, fmtResolvedPlans, renderVarsState, selectRecentResolvedPlans, MEMORY_BRIEFING_NOTE, MEMORY_BRIEFING_END } from './prompts';
 import { fmtLifeDetail } from './lifeDetails';
 import { fmtKnowledgeInjection } from './knowledge';
 import { fmtNpcAffinity, fmtNpcTiesContext, NPC_AFFINITY_BRIEFING } from './npcRelations';
 import { memory } from './store';
-import { compactTimeLabel, formatRange, latestStoryTime, splitTimeLabel, timeTagPrompt } from './timeTag';
-import { relativeTimeLabel, weekdayLabel, ageDisplay, calculateRelativeDays } from './timeRel';
+import { compactTimeLabel, formatRange, latestStoryTime, splitTimeLabel, TIME_TAG_SHORT_REMINDER, timeTagPrompt } from './timeTag';
+import { buildDateAnchorLine, relativeTimeLabel, weekdayLabel, ageDisplay, calculateRelativeDays } from './timeRel';
 import { selectViewNodes, selectLifeDetailsForInjection, type ViewNode } from './select';
 import type { LeafExtra, MemItem, MemLifeDetail, MemNpc, MemProtagonist, MemScene, MemSummary, SceneFocus } from './types';
 
 // 摘要页列表复用同一套选择逻辑,经此 re-export(纯算法在 select.ts,零依赖、可单测)
 export { selectViewNodes, type ViewNode };
 
-// 以下常量来源:SillyTavern public/script.js
-//   extension_prompt_types.IN_CHAT = 1   (script.js:486)
-//   extension_prompt_roles.SYSTEM = 0    (script.js:494)
-// getContext() 未暴露这两个枚举,故硬编码并注明出处。
+/**
+ * 顶部静态规则与历史摘要的注入顺序:
+ *
+ * 实测发现许多自定义预设会把 ST 内置的 `main` 提示词从 prompt_order 里移除或禁用;
+ * 而 ST 对扩展的 `IN_PROMPT` / `BEFORE_PROMPT` 是通过 `injectToMain()` 挂在 `main` 槽上的,
+ * 一旦预设不含 `main`,挂在 `IN_PROMPT` 的静态规则会被静默丢弃!
+ *
+ * 因此顶部静态规则必须走 `IN_CHAT` 大深度(且不与历史摘要冲突):
+ *  - 在 ST 的 `populationInjectionPrompts()` 中,对倒序的 chat 数组按 depth=0..10000 依次 splice,
+ *    最后整组 reverse() 恢复正序。
+ *  - 把静态规则放在 `D10000` (`MAX_INJECTION_DEPTH`),把历史摘要放在 `D9999`:
+ *    · 历史摘要(9999)先 splice 到倒序末尾 → reverse 后紧贴聊天的第一条正文之前;
+ *    · 静态规则(10000)后 splice 到倒序末尾 → reverse 后落在历史摘要之前(整个 chatHistory 最顶部)!
+ *  - 两槽各自独立 key、固定深度、不依赖预设是否有 `main` 槽,在任意预设下都必能注入,
+ *    且静态规则永远稳坐 chatHistory 最顶第一条,100% 吃满前缀缓存。
+ *
+ * 注:SillyTavern public/script.js:486-500
+ *   extension_prompt_types.IN_CHAT = 1
+ *   extension_prompt_roles.SYSTEM = 0
+ *   MAX_INJECTION_DEPTH = 10000
+ */
 const IN_CHAT = 1;
 const ROLE_SYSTEM = 0;
 
@@ -39,15 +56,21 @@ const LEGACY_INJECT_KEY = 'baibai_book_memory';
 /** 拆分后的 setExtensionPrompt keys;同 key 重复 set 即覆盖,天然幂等 */
 const HISTORY_INJECT_KEY = 'baibai_book_memory_history';
 const STATE_INJECT_KEY = 'baibai_book_memory_state';
-/** 时间标签固定提示词槽:注入主对话,要求每条正文前后输出 <bbs_start>/<bbs_end> */
+/** 时间标签固定提示词槽:传统模式放 D0;缓存友好模式下长规则上移到静态规则槽,D0 仅留极短提醒 */
 const TIMETAG_INJECT_KEY = 'baibai_book_time_tag';
+/** 顶部静态规则槽(缓存友好模式):承载完整时间标签规则,位于历史摘要(D9999)之前,任意预设通用 */
+const STATIC_RULES_INJECT_KEY = 'baibai_book_static_rules';
+/** 顶部静态规则深度:ST MAX_INJECTION_DEPTH = 10000,reverse 后必位于历史摘要(9999)之前 */
+const STATIC_RULES_INJECT_DEPTH = 10000;
 /** 历史摘要尽量放到聊天上下文顶部;当前状态贴近最近对话 */
 const HISTORY_INJECT_DEPTH = 9999;
+const STATE_INJECT_DEPTH_CACHE_FRIENDLY = 0;
 const STATE_INJECT_DEPTH_AFTER_LATEST_AI = 1;
 const STATE_INJECT_DEPTH_BEFORE_LATEST_AI = 2;
-/** 时间标签提示词独立注入到 D0(最底、最贴近下一条回复),作为对「下一条回复」的最强指令,
- *  不与状态快照(D1/D2)同层 */
+/** 时间标签提示词独立注入到 D0(最底、最贴近下一条回复) */
 const TIMETAG_INJECT_DEPTH = 0;
+/** 缓存友好模式下,状态块里最多汇总最近几楼的自定义变量变动(替代回写历史正文 <bbs_vars>) */
+const RECENT_VAR_LOG_FLOORS = 3;
 
 /**
  * 一条叶子是否「已启用」(应注入)。
@@ -83,16 +106,52 @@ function recentContextText(): string {
 
 /**
  * 当前状态的注入位置:
- *  - 最新 AI 已有有效摘要 → 状态已包含它,放在它之后(D1)。
- *  - 最新 AI 尚无有效摘要 → 状态不包含它,保持放在它之前(D2)。
+ *  - 缓存友好模式:固定沉底 D0(排在所有对话正文之后,不挡最新 AI 楼的缓存前缀);
+ *    若最新 AI 尚无有效摘要,在状态块头部用一句基准说明声明结算时点。
+ *  - 传统模式:
+ *    · 最新 AI 已有有效摘要 → 状态已包含它,放在它之后(D1)。
+ *    · 最新 AI 尚无有效摘要 → 状态不包含它,保持放在它之前(D2)。
  */
 function resolveStateInjectionDepth(chat: STMessage[] | null): number {
+  if (apiSettings.cacheFriendlyMode) return STATE_INJECT_DEPTH_CACHE_FRIENDLY;
   if (!chat) return STATE_INJECT_DEPTH_BEFORE_LATEST_AI;
   for (let i = chat.length - 1; i >= 0; i--) {
     if (!isTrackableAiMessage(chat[i])) continue;
     return leafValid(chat[i]) ? STATE_INJECT_DEPTH_AFTER_LATEST_AI : STATE_INJECT_DEPTH_BEFORE_LATEST_AI;
   }
   return STATE_INJECT_DEPTH_BEFORE_LATEST_AI;
+}
+
+/** 最新可追踪 AI 楼是否还没有有效摘要(用于缓存友好模式在 D0 状态块标注「结算至上一轮」)。 */
+function isLatestAiUnsummarized(chat: STMessage[] | null): boolean {
+  if (!chat) return false;
+  for (let i = chat.length - 1; i >= 0; i--) {
+    if (!isTrackableAiMessage(chat[i])) continue;
+    return !leafValid(chat[i]);
+  }
+  return false;
+}
+
+/**
+ * 汇总最近几条有变量变动的有效叶子(供缓存友好模式放进底部状态块,替代向历史正文回写 <bbs_vars>)。
+ * 按时间升序排列,空则返回空串。
+ */
+function fmtRecentVarLogs(chat: STMessage[] | null, limit = RECENT_VAR_LOG_FLOORS): string {
+  if (!chat?.length || limit <= 0) return '';
+  const entries: string[] = [];
+  for (let i = chat.length - 1; i >= 0 && entries.length < limit; i--) {
+    const m = chat[i];
+    if (m?.extra?.bbs_omit || !leafValid(m)) continue;
+    const leaf = getLeaf(m);
+    const ops = leaf?.delta?.varOps;
+    if (!leaf || !ops?.length) continue;
+    const inline = fmtVarOpsInline(ops);
+    if (!inline) continue;
+    const time = (leaf.timeEnd || leaf.timeStart || leaf.timeLabel || '').trim();
+    const lines = inline.split('\n').map(l => `  - ${time ? `${time}: ` : ''}${l}`);
+    entries.unshift(lines.join('\n'));
+  }
+  return entries.join('\n');
 }
 
 /** 构建统一森林视图:叶子(leafValid)+ 压缩节点,根 = 未被任何 childIds 引用者 */
@@ -272,6 +331,44 @@ export function renderHistoryNodesWithRelative(nodes: ViewNode[], now: string): 
     .join('\n\n');
 }
 
+/** 给一个完整时间点追加静态周几(不含会随故事推进变化的相对时间,缓存友好)。 */
+function timePointWithWeekday(time: string): string {
+  const value = time.trim();
+  if (!value) return '';
+  const wd = weekdayLabel(value);
+  return wd ? `${value}(${wd})` : value;
+}
+
+/** 总结节点起止时间(仅绝对时间 + 静态周几,跨天不改写)。 */
+function nodeRangeStable(n: ViewNode): string {
+  const { start, end } = nodeTimeRange(n);
+  if (!start && !end) return '';
+  if (start && end && start !== end) {
+    return `${timePointWithWeekday(start)} - ${timePointWithWeekday(end)}`;
+  }
+  return timePointWithWeekday(start || end);
+}
+
+/**
+ * 缓存友好版历史摘要渲染:不拼动态相对时间(「今天/昨天/3天前」),仅保留绝对时间与静态周几。
+ * 同一条历史节点的内容一旦写入就永久不变,跨天不会击穿顶部历史摘要的 LLM Prompt Cache;
+ * 相对时间距离由底部易变状态块的「日期参照」行兜底。
+ */
+export function renderHistoryNodesStable(nodes: ViewNode[]): string {
+  return nodes
+    .map(n => {
+      if (n.kind === 'comp') {
+        const range = nodeRangeStable(n);
+        return range ? `【${range}】${n.text}` : n.text;
+      }
+      const t = nodeTime(n);
+      if (!t) return n.text;
+      const wd = weekdayLabel(nodeEventTime(n));
+      return wd ? `【(${wd}) ${t}】${n.text}` : `【${t}】${n.text}`;
+    })
+    .join('\n\n');
+}
+
 /** 组合历史摘要注入文本;无启用摘要时返回空串(注入空串等于清除)。 */
 export function buildHistoryInjectionText(): string {
   const chat = getContext()?.chat ?? null;
@@ -279,9 +376,13 @@ export function buildHistoryInjectionText(): string {
   // 从森林选「最高存活压缩层」节点(被收纳的不重复、窗口内全文叶子不注入)
   const sums = selectInjectionNodes(memory.summaries, chat);
   if (!sums.length) return '';
-  // 注入路径带相对时间前缀;参照点 = 故事内最新时间(读正文标签,不受是否已摘影响)
+  // 缓存友好模式:去掉会随跨天整体改写前缀的动态相对时间,只保留绝对时间+静态周几;
+  // 传统模式:维持带相对时间前缀的渲染(参照点 = 故事内最新时间)。
+  const rendered = apiSettings.cacheFriendlyMode
+    ? renderHistoryNodesStable(sums)
+    : renderHistoryNodesWithRelative(sums, latestStoryTime(chat));
   // 首尾私密简报框定,避免主模型把摘要当成要复述/输出的模板
-  return `${MEMORY_BRIEFING_NOTE}\n[历史剧情摘要]\n${renderHistoryNodesWithRelative(sums, latestStoryTime(chat))}\n${MEMORY_BRIEFING_END}`;
+  return `${MEMORY_BRIEFING_NOTE}\n[历史剧情摘要]\n${rendered}\n${MEMORY_BRIEFING_END}`;
 }
 
 /**
@@ -558,11 +659,27 @@ export function buildStateInjectionText(): string {
   const npcsOn = inj.npcs && scenesOn;
   const itemsOn = inj.items && scenesOn;
 
+  const chat = getContext()?.chat ?? null;
+  const cacheFriendly = apiSettings.cacheFriendlyMode;
+
   const st: string[] = [];
+  // 缓存友好模式下状态块固定沉底 D0(位于最新 AI 正文之后):若最新 AI 尚未完成摘要,
+  // 明确声明本快照结算至上一轮结束,防主模型把旧快照覆盖掉紧邻最新正文的新进展。
+  if (cacheFriendly && isLatestAiUnsummarized(chat)) {
+    const asOf = memory.state.time ? `（截至 ${memory.state.time}）` : '';
+    st.push(`快照时点说明:以下状态结算至上一轮已摘要剧情${asOf};紧邻上方的最新正文若已有新时间、地点、物品或状态变化,以最新正文为准。`);
+  }
   if (memory.state.time) {
     // 周几只在标准公历带年份时有(weekdayLabel 自带门槛),古风/架空时间不标
     const wd = weekdayLabel(memory.state.time);
     st.push(`当前时间:${memory.state.time}${wd ? ` (${wd})` : ''}`);
+  }
+  // 缓存友好模式下顶部历史摘要不再带动态相对时间,这里补一行极短的今/昨/前天公历对照,
+  // 用最新故事时间(读正文标签,不受滞后一楼影响)作参照。
+  if (cacheFriendly) {
+    const anchorNow = latestStoryTime(chat) || memory.state.time;
+    const anchor = buildDateAnchorLine(anchorNow);
+    if (anchor) st.push(anchor);
   }
   if (memory.state.location) st.push(`当前地点:${oneLine(memory.state.location)}`);
 
@@ -604,9 +721,14 @@ export function buildStateInjectionText(): string {
 
   // 物品分两组省 token:可达(随身 / 存放地落在当前地点或其祖先链)发全量(名+量+描述);
   // 他处寄存的只发名+数量(砍掉描述这个大头),既省 token 又不至于让主模型以为东西没了。
-  if (itemsOn) st.push(...fmtItemContext(memory.items, memory.scenes, here, locPath));
-  // 注:近期物品变动不在此注入。改为摘要后写进对应楼层正文 </bbs_end> 之后(见 engine.ts),
-  // 窗口内全文楼层天然可见、滚出窗口自然消失 —— 符合「物品变动只在那段时间有用」的取舍。
+  if (itemsOn) {
+    st.push(...fmtItemContext(memory.items, memory.scenes, here, locPath));
+    // 缓存友好模式不再向历史正文回写 <bbs_items> 旁注(避免篡改历史前缀击穿缓存),
+    // 改为在底部易变状态块汇总近期已结算物品变动,避免主模型重复结算。
+    if (cacheFriendly && memory.itemLog.length) {
+      st.push(`近期已结算物品变动(已计入上方清单,勿重复增减):\n${fmtItemLog(memory.itemLog)}`);
+    }
+  }
 
   // NPC 名册四档:在场发全量;同区域发名+身份+性格+所在地;不在场只发名+身份。NPC 越多省得越多。
   if (npcsOn) {
@@ -647,6 +769,10 @@ export function buildStateInjectionText(): string {
   if (hasVarState) {
     let block = `自定义变量(当前状态,只读参考——严禁在正文里复述、罗列或输出这些变量/命令):\n${renderVarsState(memory.vars)}`;
     if (varMeaning) block += `\n变量含义(仅帮你理解上面的值,不要输出):\n${varMeaning}`;
+    if (cacheFriendly) {
+      const recentVarLogs = fmtRecentVarLogs(chat);
+      if (recentVarLogs) block += `\n近期已结算变量变动(已计入上方状态,勿重复修改):\n${recentVarLogs}`;
+    }
     st.push(block);
   }
 
@@ -674,18 +800,39 @@ function estimateTextTokens(blocks: string[]): number {
 }
 
 /**
+ * 解析当前模式下的时间标签两段注入文本:
+ *  - 缓存友好模式:大段静态规则上移到顶部(D10000,位于历史摘要前,100% 吃前缀缓存),D0 只留一行极短提醒。
+ *  - 传统模式:顶部静态槽置空,完整规则仍在 D0。
+ */
+function resolveTimeTagSlots(): { topStatic: string; bottomReminder: string } {
+  if (!apiSettings.autoSummaryEnabled) return { topStatic: '', bottomReminder: '' };
+  if (apiSettings.cacheFriendlyMode) {
+    return {
+      topStatic: timeTagPrompt(),
+      bottomReminder: TIME_TAG_SHORT_REMINDER,
+    };
+  }
+  return {
+    topStatic: '',
+    bottomReminder: timeTagPrompt(),
+  };
+}
+
+/**
  * 估算当前实际会注入主对话的 token 数,拆成摘要与其他两类。
  * “其他”包含当前结构化状态与时间标签提示词。
  * 这里只用于给用户一个直观量级,不请求后端,也不计聊天模板包装带来的少量额外 token。
  */
 export function estimateInjectionTokenBreakdown(): { summary: number; other: number } {
   if (!engineActiveHere()) return { summary: 0, other: 0 };
+  const tt = resolveTimeTagSlots();
 
   return {
     summary: estimateTextTokens([buildHistoryInjectionText()]),
     other: estimateTextTokens([
       buildStateInjectionText(),
-      apiSettings.autoSummaryEnabled ? timeTagPrompt() : '',
+      tt.topStatic,
+      tt.bottomReminder,
     ]),
   };
 }
@@ -702,11 +849,13 @@ export function refreshInjection(): void {
   const fn = ctx?.setExtensionPrompt;
   if (typeof fn !== 'function') return;
   const stateDepth = resolveStateInjectionDepth(ctx?.chat ?? null);
+  const tt = resolveTimeTagSlots();
   fn(LEGACY_INJECT_KEY, '', IN_CHAT, STATE_INJECT_DEPTH_BEFORE_LATEST_AI, false, ROLE_SYSTEM, null);
+  fn(STATIC_RULES_INJECT_KEY, tt.topStatic, IN_CHAT, STATIC_RULES_INJECT_DEPTH, false, ROLE_SYSTEM, null);
   fn(HISTORY_INJECT_KEY, buildHistoryInjectionText(), IN_CHAT, HISTORY_INJECT_DEPTH, false, ROLE_SYSTEM, null);
   fn(STATE_INJECT_KEY, buildStateInjectionText(), IN_CHAT, stateDepth, false, ROLE_SYSTEM, null);
-  // 时间标签固定提示词:跟随自动摘要开关注入主对话,关闭时注入空串(等于清除)
-  fn(TIMETAG_INJECT_KEY, apiSettings.autoSummaryEnabled ? timeTagPrompt() : '', IN_CHAT, TIMETAG_INJECT_DEPTH, false, ROLE_SYSTEM, null);
+  // 时间标签槽(D0):传统模式发完整规则,缓存友好模式只发极短提醒,关闭自动摘要时注入空串
+  fn(TIMETAG_INJECT_KEY, tt.bottomReminder, IN_CHAT, TIMETAG_INJECT_DEPTH, false, ROLE_SYSTEM, null);
 }
 
 /** 清除注入(注入空串)。切到无记忆的聊天时由 refreshInjection 自动完成,此处供显式调用。 */
@@ -714,6 +863,7 @@ export function clearInjection(): void {
   const ctx = getContext();
   const stateDepth = resolveStateInjectionDepth(ctx?.chat ?? null);
   ctx?.setExtensionPrompt?.(LEGACY_INJECT_KEY, '', IN_CHAT, STATE_INJECT_DEPTH_BEFORE_LATEST_AI, false, ROLE_SYSTEM, null);
+  ctx?.setExtensionPrompt?.(STATIC_RULES_INJECT_KEY, '', IN_CHAT, STATIC_RULES_INJECT_DEPTH, false, ROLE_SYSTEM, null);
   ctx?.setExtensionPrompt?.(HISTORY_INJECT_KEY, '', IN_CHAT, HISTORY_INJECT_DEPTH, false, ROLE_SYSTEM, null);
   ctx?.setExtensionPrompt?.(STATE_INJECT_KEY, '', IN_CHAT, stateDepth, false, ROLE_SYSTEM, null);
   ctx?.setExtensionPrompt?.(TIMETAG_INJECT_KEY, '', IN_CHAT, TIMETAG_INJECT_DEPTH, false, ROLE_SYSTEM, null);

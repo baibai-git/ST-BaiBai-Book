@@ -2376,9 +2376,10 @@ export function editLeafFull(
 /**
  * 用叶子当前 delta 重写该楼正文的 <bbs_items>/<bbs_vars> 旁注(供楼内编辑后同步正文)。
  * 基准物品状态 = 本楼之前(deriveMemory 到 index,不含本楼),与摘要落叶时一致。
+ * 缓存友好模式不向历史正文回写旁注(避免篡改历史前缀击穿 Prompt Cache),仅保留旧楼清理逻辑不新增标签。
  */
 function rewriteFloorTags(chat: STMessage[], index: number, delta: StoredDelta): void {
-  if (apiSettings.summaryOnlyMode) return;
+  if (apiSettings.summaryOnlyMode || apiSettings.cacheFriendlyMode) return;
 
   const leaf = getLeaf(chat[index]);
   const time = optText(leaf?.timeEnd) || optText(leaf?.timeStart) || '';

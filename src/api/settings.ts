@@ -225,8 +225,25 @@ export interface ApiSettings {
   summaryOnlyMode: boolean;
   /** 注入设置:各状态块是否注入主模型(仅摘要模式开启时整组不生效) */
   injection: InjectionSections;
-  /** 保留最近 N 条 AI 消息发全文(滑动窗口);更早的自动摘要并隐藏 */
+  /** 保留最近 N 条 AI 消息发全文(滑动窗口最小下限);超出后与 cacheWindowStep 共同决定批式隐藏 */
   keepRecent: number;
+  /**
+   * 缓存友好模式(默认开):优化主对话 Prompt 前缀稳定性,大幅提升 LLM Prompt Caching 命中率。
+   * 开启后:
+   *  - 批式截断窗口:保留窗口按「keepRecent ~ keepRecent + cacheWindowStep」滞回运转,蓄水期只追加正文、
+   *    不逐轮滚动隐藏与改写顶部历史摘要,攒够 cacheWindowStep 条才一次性批量隐藏;
+   *  - 顶部历史摘要去掉动态相对时间(保留绝对时间与静态周几),底部状态块补一行今日/昨日日期锚点;
+   *  - 停止向已落定的历史楼层正文回写 <bbs_items>/<bbs_vars> 旁注,改在底部状态块汇总近期变动;
+   *  - 状态块固定沉底 D0(附结算时点声明),完整时间标签规则上移顶部静态区、D0 仅留极短提醒。
+   * 关闭后完全退回逐楼滑动 + D1/D2 状态 + 顶部相对时间 + 正文旁注的传统模式。
+   */
+  cacheFriendlyMode: boolean;
+  /**
+   * 缓存友好模式下的「批量隐藏步长」(AI 消息条数,默认 8;0 = 仍逐楼隐藏)。
+   * 窗口内可见 AI 消息涨到 keepRecent + cacheWindowStep 时,一次性把最旧的超出部分批量隐藏并回落到 keepRecent;
+   * 在两次切窗之间的连续 cacheWindowStep 轮里,顶部历史摘要与窗口正文纯 append-only,前缀缓存稳定命中。
+   */
+  cacheWindowStep: number;
   /** 排除的角色名:这些名字(含重名卡)的聊天里,记忆系统所有功能都不生效 */
   excludedChars: string[];
   /** 摘要/总结时**整本排除**的世界书文件名:这些书的所有激活条目都不进摘要上下文。
@@ -407,6 +424,8 @@ function defaults(): ApiSettings {
     summaryOnlyMode: false,
     injection: { sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
     keepRecent: 3,
+    cacheFriendlyMode: true,
+    cacheWindowStep: 8,
     excludedChars: [],
     excludedWorldNames: [],
     // 空起步:内置默认规则(DEFAULT_WI_PATTERNS)由 hydrateSettings「播种」发放,只发一次。
@@ -514,6 +533,14 @@ function normalize(raw: unknown): ApiSettings {
   merged.channels = (Array.isArray(merged.channels) ? merged.channels : []).map(normalizeChannel);
   // 字数档位:仅两个合法值,旧数据缺失/非法回退详细(= 老用户行为不变)
   merged.verbosity = merged.verbosity === 'concise' ? 'concise' : 'detailed';
+  // 缓存友好模式:布尔,老配置缺失时默认开启以获得前缀缓存收益
+  merged.cacheFriendlyMode =
+    typeof merged.cacheFriendlyMode === 'boolean' ? merged.cacheFriendlyMode : true;
+  // 批式隐藏步长:非负整数,缺失/非法回退默认 8(0 = 退化为逐楼隐藏)
+  merged.cacheWindowStep =
+    Number.isFinite(merged.cacheWindowStep) && merged.cacheWindowStep >= 0
+      ? Math.floor(merged.cacheWindowStep)
+      : 8;
   // 叶子层保留条数:非负整数,缺失/非法回退默认 3(0=旧行为攒够即全压)
   merged.leafKeepRecent =
     Number.isFinite(merged.leafKeepRecent) && merged.leafKeepRecent >= 0
@@ -666,6 +693,8 @@ function applyInto(target: ApiSettings, src: ApiSettings): void {
   target.summaryOnlyMode = src.summaryOnlyMode;
   target.injection = src.injection;
   target.keepRecent = src.keepRecent;
+  target.cacheFriendlyMode = src.cacheFriendlyMode;
+  target.cacheWindowStep = src.cacheWindowStep;
   target.excludedChars = src.excludedChars;
   target.excludedWorldNames = src.excludedWorldNames;
   target.excludedWorldInfoPatterns = src.excludedWorldInfoPatterns;
