@@ -1115,7 +1115,7 @@ function exportPublicApiDocument() {
           <span class="bbs-field-label">保留最近 AI 消息数</span>
           <input v-model.number="apiSettings.keepRecent" class="bbs-input bbs-num" type="number" min="0" />
         </label>
-        <p class="bbs-field-hint">保留多少条 AI 消息发送全文(也是缓存友好模式下批量隐藏后的保留下限)。</p>
+        <p class="bbs-field-hint">保留多少条 AI 消息发送全文(也是开启缓存兼容时批量隐藏后的保留下限)。</p>
         <label class="bbs-num-row">
           <span class="bbs-field-label">每次总结 AI 消息数</span>
           <input v-model.number="apiSettings.leafBatchThreshold" class="bbs-input bbs-num" type="number" min="0" />
@@ -1223,15 +1223,13 @@ function exportPublicApiDocument() {
       <!-- 缓存设置 -->
       <Collapsible title="缓存设置" :open="false">
         <label class="bbs-switch-row">
-          <span class="bbs-field-label">缓存友好模式（省费提速）</span>
+          <span class="bbs-field-label">缓存兼容</span>
           <input v-model="apiSettings.cacheFriendlyMode" type="checkbox" class="bbs-checkbox" />
         </label>
-        <p class="bbs-field-hint">
-          提升主对话 LLM Prompt Caching（前缀缓存）命中率：窗口按步长批量隐藏、顶部历史摘要去除跨天改写的相对时间（改为底部日期对照）、不再向历史正文回写物品/变量旁注、状态块固定沉底 D0 并将完整时间标签规则上移到顶部静态区。关闭后退回传统模式。
-        </p>
+        <p class="bbs-field-hint">修改提示词注入和自动隐藏节奏，优化缓存率</p>
 
         <label class="bbs-num-row">
-          <span class="bbs-field-label">批量隐藏步长（缓存窗口）</span>
+          <span class="bbs-field-label">批量隐藏楼数</span>
           <input
             v-model.number="apiSettings.cacheWindowStep"
             class="bbs-input bbs-num"
@@ -1241,7 +1239,7 @@ function exportPublicApiDocument() {
           />
         </label>
         <p class="bbs-field-hint">
-          缓存友好模式生效。可见 AI 消息从「保留数」自然增长到「保留数 + 步长」期间不切窗、不改顶部历史摘要（前缀纯追加，吃满缓存）；触顶后一次性批量隐藏最旧的「步长」条。默认 8（0 = 退回逐楼隐藏）。
+          超出「保留最近 AI 消息数」后，攒满这么多条 AI 回复再一起隐藏，避免每轮破坏缓存（默认 8，0 = 逐条隐藏）。
         </p>
 
         <hr class="bbs-rule" />
