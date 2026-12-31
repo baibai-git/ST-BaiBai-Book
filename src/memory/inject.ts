@@ -369,6 +369,82 @@ export function renderHistoryNodesStable(nodes: ViewNode[]): string {
     .join('\n\n');
 }
 
+/** 抽取时间字符串中的日期展示键(去掉具体时刻,保留同一天的自然日期部分供去重与对照)。 */
+function dateKeyOfTime(timeStr: string): string {
+  const s = timeStr.trim();
+  if (!s) return '';
+  // 公历数字日期:如 "2026/03/05 14:20" / "2026-3-5 傍晚" → "2026/03/05"
+  const numFull = s.match(/^(\d{4,}[/.\-．。﹒]\d{1,2}[/.\-．。﹒]\d{1,2})/);
+  if (numFull) return numFull[1];
+  const numShort = s.match(/^(\d{1,2}[/.\-．。﹒]\d{1,2})(?=$|\s)/);
+  if (numShort) return numShort[1];
+  // 中文年月日 / 古风历法:如 "庆历三年八月初七 亥时" / "2026年9月10日 下午" → "庆历三年八月初七" / "2026年9月10日"
+  const cn = s.match(/^(.*?\d*\s*(?:年\s*)?[^\s]{1,4}月(?:初?[一二三四五六七八九十廿卅\d]{1,3})[日号]?)/);
+  if (cn) return cn[1].trim();
+  // 兜底:去掉末尾常见钟点(HH:MM)或常见时段词
+  return s.replace(/\s+\d{1,2}:\d{2}(?::\d{2})?.*$/, '').trim();
+}
+
+/**
+ * 为缓存兼容模式生成底部 D0 用的「历史日期距今对照」短表:
+ *  - 顶部历史摘要(D9999)为了不破缓存只保留绝对日期,不写动态「昨天/3天前/2周前」;
+ *  - 这里直接复用原版 relativeTimeLabel,把所有已注入历史摘要涉及的日期一次性算好放到易变 D0 底部,
+ *    既 0 损耗顶部缓存,又让主模型无需心算日期减法、不会把多日前的往事错口说成「昨天」。
+ *  - 覆盖范围:公历、古风、农历、架空同月等所有 relativeTimeLabel 支持的时间格式。
+ */
+export function buildHistoryRelativeTimeTable(nodes: ViewNode[], now: string): string {
+  const refNow = now.trim();
+  if (!nodes.length || !refNow) return '';
+
+  // 按节点展示的日期去重(保持时间正序),每条只保留最简洁的「日期 → 距今」映射
+  const seen = new Set<string>();
+  const rows: string[] = [];
+
+  const pushPoint = (rawTime: string) => {
+    const t = rawTime.trim();
+    if (!t) return;
+    const rel = relativeTimeLabel(t, refNow);
+    if (!rel) return;
+    const key = dateKeyOfTime(t) || t;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const wd = weekdayLabel(t);
+    const label = wd ? `${key}(${wd})` : key;
+    rows.push(`- ${label} → ${rel}`);
+  };
+
+  for (const n of nodes) {
+    if (n.kind === 'comp') {
+      const { start, end } = nodeTimeRange(n);
+      const relStart = start ? relativeTimeLabel(start, refNow) : '';
+      const relEnd = end ? relativeTimeLabel(end, refNow) : '';
+      if (start && end && start !== end && (relStart || relEnd)) {
+        const kStart = dateKeyOfTime(start) || start;
+        const kEnd = dateKeyOfTime(end) || end;
+        if (kStart === kEnd) {
+          pushPoint(end);
+        } else {
+          const rangeKey = `${kStart} - ${kEnd}`;
+          if (!seen.has(rangeKey)) {
+            seen.add(rangeKey);
+            const relText = relStart && relEnd
+              ? (relStart === relEnd ? relStart : `${relStart} 至 ${relEnd}`)
+              : (relStart || relEnd);
+            rows.push(`- ${rangeKey} → ${relText}`);
+          }
+        }
+      } else {
+        pushPoint(end || start);
+      }
+    } else {
+      pushPoint(nodeEventTime(n));
+    }
+  }
+
+  if (!rows.length) return '';
+  return `历史摘要日期距今对照(提及往事时按此表述,切勿把多日前错称昨天):\n${rows.join('\n')}`;
+}
+
 /** 组合历史摘要注入文本;无启用摘要时返回空串(注入空串等于清除)。 */
 export function buildHistoryInjectionText(): string {
   const chat = getContext()?.chat ?? null;
@@ -674,12 +750,17 @@ export function buildStateInjectionText(): string {
     const wd = weekdayLabel(memory.state.time);
     st.push(`当前时间:${memory.state.time}${wd ? ` (${wd})` : ''}`);
   }
-  // 缓存友好模式下顶部历史摘要不再带动态相对时间,这里补一行极短的今/昨/前天公历对照,
-  // 用最新故事时间(读正文标签,不受滞后一楼影响)作参照。
+  // 缓存友好模式下顶部历史摘要不再带动态相对时间:
+  //  1. 先附一行今/昨/前天公历锚点(覆盖窗口内最近几楼的正文日期);
+  //  2. 再附顶部已注入历史摘要的精确「日期 → 距今」对照表(覆盖数天/数周/数月前及古风历法),
+  //     0 损耗顶部缓存,同时彻底杜绝模型懒得心算日期减法而把旧事统称「昨天」。
   if (cacheFriendly) {
     const anchorNow = latestStoryTime(chat) || memory.state.time;
     const anchor = buildDateAnchorLine(anchorNow);
     if (anchor) st.push(anchor);
+    const historyNodes = selectInjectionNodes(memory.summaries, chat);
+    const relTable = buildHistoryRelativeTimeTable(historyNodes, anchorNow);
+    if (relTable) st.push(relTable);
   }
   if (memory.state.location) st.push(`当前地点:${oneLine(memory.state.location)}`);
 

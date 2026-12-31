@@ -10,6 +10,7 @@ import { comparePromptPrefix } from './cacheDiag';
 import { resolveActiveWindowStart, resolveKeepStart, summarizeFloor } from './engine';
 import {
   buildHistoryInjectionText,
+  buildHistoryRelativeTimeTable,
   buildStateInjectionText,
   refreshInjection,
   renderHistoryNodesStable,
@@ -162,6 +163,32 @@ describe('prompt caching optimization', () => {
 
       expect(buildDateAnchorLine('2026/9/12 08:30')).toBe('日期参照: 今天=2026/9/12(周六) | 昨天=2026/9/11(周五) | 前天=2026/9/10(周四)');
       expect(buildDateAnchorLine('元持三年春')).toBe('');
+
+      // 底部 D0 历史摘要日期距今对照表:覆盖多周/多天前、区间总结及古风纪年,并自动按天去重
+      const table = buildHistoryRelativeTimeTable(
+        [
+          { id: 'c1', kind: 'comp', level: 1, text: '早年往事', timeStart: '2026/8/20 09:00', timeEnd: '2026/8/25 18:00', childIds: [], msgIndex: -1, active: true, floorStart: 0, floorEnd: 5, createdAt: 1 },
+          { id: 'l1', kind: 'leaf', level: 0, text: '上周事件A', timeStart: '2026/9/5 10:00', timeEnd: '2026/9/5 11:00', childIds: [], msgIndex: 6, active: true, createdAt: 2 },
+          { id: 'l2', kind: 'leaf', level: 0, text: '上周事件B(同天去重)', timeStart: '2026/9/5 15:00', timeEnd: '2026/9/5 16:00', childIds: [], msgIndex: 7, active: true, createdAt: 3 },
+          { id: 'l3', kind: 'leaf', level: 0, text: '前天事件', timeStart: '2026/9/10 12:00', timeEnd: '2026/9/10 13:00', childIds: [], msgIndex: 8, active: true, createdAt: 4 },
+        ],
+        '2026/9/12 08:30',
+      );
+      expect(table).toContain('历史摘要日期距今对照');
+      expect(table).toContain('2026/8/20 - 2026/8/25 →');
+      expect(table).toContain('- 2026/9/5(周六) → 上周六');
+      expect(table).toContain('- 2026/9/10(周四) → 前天');
+      // 同一天两条叶子只输出一行
+      expect(table.match(/2026\/9\/5/g)?.length).toBe(1);
+
+      // 古风历法同样支持相对天数对照
+      const ancient = buildHistoryRelativeTimeTable(
+        [
+          { id: 'a1', kind: 'leaf', level: 0, text: '旧事', timeStart: '庆历三年八月初一 辰时', timeEnd: '庆历三年八月初一 午时', childIds: [], msgIndex: 0, active: true, createdAt: 1 },
+        ],
+        '庆历三年八月初十 申时',
+      );
+      expect(ancient).toContain('- 庆历三年八月初一 → 9天前');
     });
   });
 
