@@ -114,7 +114,7 @@ function maybeToastCacheInterference(sample: PromptCacheSample, list: CacheInter
   const more = highItems.length > 2 ? ` 等 ${highItems.length} 项` : '';
   const hitText = sample.hitRatePercent !== null ? `（当前前缀命中 ${sample.hitRatePercent}%）` : '';
   toast(
-    `检测到 ${previewNames}${more} 正在破坏主对话缓存${hitText}，可在「柏宝书 → 设置 → 摘要设置」查看关闭建议`,
+    `检测到 ${previewNames}${more} 正在破坏主对话缓存${hitText}，可在「柏宝书 → 设置 → 缓存设置」查看关闭建议`,
     'warning',
   );
 }

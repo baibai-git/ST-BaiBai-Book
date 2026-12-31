@@ -1116,13 +1116,118 @@ function exportPublicApiDocument() {
           <input v-model.number="apiSettings.keepRecent" class="bbs-input bbs-num" type="number" min="0" />
         </label>
         <p class="bbs-field-hint">保留多少条 AI 消息发送全文(也是缓存友好模式下批量隐藏后的保留下限)。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">每次总结 AI 消息数</span>
+          <input v-model.number="apiSettings.leafBatchThreshold" class="bbs-input bbs-num" type="number" min="0" />
+        </label>
+        <p class="bbs-field-hint">每次总结多少条摘要,不计算 user 楼层,0 为关闭自动总结。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">总结时保留摘要数</span>
+          <input v-model.number="apiSettings.leafKeepRecent" class="bbs-input bbs-num" type="number" min="0" />
+        </label>
+        <p class="bbs-field-hint">总结时在末尾保留这么多条摘要不压缩,让隐藏区始终留一截细节、避免总结后信息断崖。例:每次总结 12、这里填 3,则攒够 15 条才总结,压最旧 12 条,留最新 3 条摘要。0 为攒够即全压(旧行为),默认 3。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">二次总结</span>
+          <input v-model.number="apiSettings.resummaryThreshold" class="bbs-input bbs-num" type="number" min="0" />
+        </label>
+        <p class="bbs-field-hint">L1 总结达到多少条后压成一条 L2,0 为关闭。默认 7。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">高层总结</span>
+          <input v-model.number="apiSettings.higherResummaryThreshold" class="bbs-input bbs-num" type="number" min="0" />
+        </label>
+        <p class="bbs-field-hint">L2 及以上总结达到多少条后再压一层。高层正文更长,建议使用较小阈值；0 为关闭,默认 3。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">附带近期已完成计划</span>
+          <input v-model.number="apiSettings.recentResolvedPlansCount" class="bbs-input bbs-num" type="number" min="0" />
+        </label>
+        <p class="bbs-field-hint">在状态快照里附带「已完成的计划/悬念」,提醒 AI 别把刚了结的事又当未完成去推进或重复记录;主模型注入与摘要副API同时附带。计划、悬念各取最近这么多条(如填 5 = 最多计划 5 + 悬念 5)。0 为不附带,默认 5。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">失败重试次数</span>
+          <input v-model.number="apiSettings.summaryMaxRetries" class="bbs-input bbs-num" type="number" min="0" />
+        </label>
+        <p class="bbs-field-hint">摘要/总结请求失败(报错或返回内容无法解析)时最多额外重试几次,0 为不重试。默认 1。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">批量补摘·每批字数</span>
+          <input v-model.number="apiSettings.batchMaxChars" class="bbs-input bbs-num" type="number" min="500" step="500" />
+        </label>
+        <p class="bbs-field-hint">批量补摘时,每次请求最多打包多少字正文(清洗后)就切一批。越大越省 token/越快,但太大会让 AI 注意力分散、质量下降。默认 30000。</p>
+        <label class="bbs-num-row">
+          <span class="bbs-field-label">批量补摘·每批楼数上限</span>
+          <input v-model.number="apiSettings.batchMaxFloors" class="bbs-input bbs-num" type="number" min="1" />
+        </label>
+        <p class="bbs-field-hint">字数没到上限时,楼数到此也切批,作为兜底。默认 10。</p>
+      </Collapsible>
 
+      <!-- 注入设置 -->
+      <Collapsible title="注入设置" :open="false">
+        <p class="bbs-field-hint">选择哪些状态块注入主对话(生成正文的请求)。这些开关<strong>只影响主模型看到的内容</strong>:副 API 摘要始终能看到全量状态、照常记录,关闭某项不会导致重复记录。时间/地点、计划/悬念与自定义变量保持常驻,不在此处开关。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">仅注入剧情摘要</span>
+          <input v-model="apiSettings.summaryOnlyMode" type="checkbox" class="bbs-checkbox" />
+        </label>
+        <p class="bbs-field-hint">兼容角色卡自带的变量系统。开启后仍会分析、保存并在柏宝书内展示物品、角色、场景、计划和变量,但不再把当前状态注入主模型(下方各块开关也随之不生效),也不再向后续楼层正文写入物品/变量变动旁注。已有楼层中的旁注不会主动清理;场景页的「前往」功能不受影响。</p>
+
+        <hr class="bbs-rule" />
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">眼下局势</span>
+          <input v-model="apiSettings.injection.sceneFocus" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
+        </label>
+        <p class="bbs-field-hint">当前互动局势卡:局面、在场人、当前焦点、互动张力与即将发生之事,衔接当下场面。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">生活档案</span>
+          <input v-model="apiSettings.injection.lifeDetails" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
+        </label>
+        <p class="bbs-field-hint">控制主角及主要角色生活档案的注入。记录始终开启(AI 照常积累档案,可在角色页管理);关闭后只是不再发给主模型,重开即可恢复注入。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">主角信息</span>
+          <input v-model="apiSettings.injection.protagonist" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
+        </label>
+        <p class="bbs-field-hint">主角当前状态:性别、年龄、身份、外貌、着装、状态。自包含,不依赖场景信息。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">场景信息</span>
+          <input v-model="apiSettings.injection.scenes" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
+        </label>
+        <p class="bbs-field-hint">当前地点与祖先链(详细)+ 其他已知地点(仅名称)。<strong>NPC 名册与物品信息的在场/可达判定都依赖场景树,关闭此项后这两项也随之不注入。</strong></p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">NPC 名册</span>
+          <input v-model="apiSettings.injection.npcs" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode || !apiSettings.injection.scenes" />
+        </label>
+        <p class="bbs-field-hint">在场角色全量、同区域从简、不在场仅名与身份;依赖场景信息。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">角色好感估计</span>
+          <input v-model="apiSettings.injection.npcAffinity" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode || !apiSettings.injection.npcs" />
+        </label>
+        <p class="bbs-field-hint">NPC 名册里的五档好感估计(内心好感/外在态度/说明)。记录与角色页展示始终开启;关闭后名册照发、只是不附带好感——适合角色卡自带好感系统、不想两套并行的场合。</p>
+
+        <!-- 不随「仅注入摘要」禁用:此开关同时管记录 -->
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">角色对主角的了解</span>
+          <input v-model="apiSettings.injection.knowledge" type="checkbox" class="bbs-checkbox" />
+        </label>
+        <p class="bbs-field-hint">记录每个角色知道(或以为)的主角的事,发给主要角色和在场角色;没记过、剧情里也没交代过的私事(身世、经历、秘密、喜好、名字)默认该角色不知道,防止角色凭人设/世界书全知主角。有记录的角色卡上会显示最近两条,点开或点灯泡按钮可查看和修改。关闭后不再记录也不再发送,已有清单保留。此项独立于「NPC 名册」:只关名册时,这里仍会带出主要/在场角色的名字。</p>
+
+        <label class="bbs-switch-row">
+          <span class="bbs-field-label">物品信息</span>
+          <input v-model="apiSettings.injection.items" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode || !apiSettings.injection.scenes" />
+        </label>
+        <p class="bbs-field-hint">随身/可达物品发全量,他处寄存仅名与数量;依赖场景信息。</p>
+      </Collapsible>
+
+      <!-- 缓存设置 -->
+      <Collapsible title="缓存设置" :open="false">
         <label class="bbs-switch-row">
           <span class="bbs-field-label">缓存友好模式（省费提速）</span>
           <input v-model="apiSettings.cacheFriendlyMode" type="checkbox" class="bbs-checkbox" />
         </label>
         <p class="bbs-field-hint">
-          提升主对话 LLM Prompt Caching（前缀缓存）命中率：窗口按步长批量隐藏、顶部历史摘要去除跨天改写的相对时间（改为底部日期对照）、不再向历史正文回写物品/变量旁注、状态块固定沉底 D0 并将完整时间标签规则上移到顶部静态区。
+          提升主对话 LLM Prompt Caching（前缀缓存）命中率：窗口按步长批量隐藏、顶部历史摘要去除跨天改写的相对时间（改为底部日期对照）、不再向历史正文回写物品/变量旁注、状态块固定沉底 D0 并将完整时间标签规则上移到顶部静态区。关闭后退回传统模式。
         </p>
 
         <label class="bbs-num-row">
@@ -1138,6 +1243,8 @@ function exportPublicApiDocument() {
         <p class="bbs-field-hint">
           缓存友好模式生效。可见 AI 消息从「保留数」自然增长到「保留数 + 步长」期间不切窗、不改顶部历史摘要（前缀纯追加，吃满缓存）；触顶后一次性批量隐藏最旧的「步长」条。默认 8（0 = 退回逐楼隐藏）。
         </p>
+
+        <hr class="bbs-rule" />
 
         <div class="bbs-cache-diag">
           <div class="bbs-cache-diag-head">
@@ -1260,108 +1367,6 @@ function exportPublicApiDocument() {
             ></textarea>
           </div>
         </div>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">每次总结 AI 消息数</span>
-          <input v-model.number="apiSettings.leafBatchThreshold" class="bbs-input bbs-num" type="number" min="0" />
-        </label>
-        <p class="bbs-field-hint">每次总结多少条摘要,不计算 user 楼层,0 为关闭自动总结。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">总结时保留摘要数</span>
-          <input v-model.number="apiSettings.leafKeepRecent" class="bbs-input bbs-num" type="number" min="0" />
-        </label>
-        <p class="bbs-field-hint">总结时在末尾保留这么多条摘要不压缩,让隐藏区始终留一截细节、避免总结后信息断崖。例:每次总结 12、这里填 3,则攒够 15 条才总结,压最旧 12 条,留最新 3 条摘要。0 为攒够即全压(旧行为),默认 3。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">二次总结</span>
-          <input v-model.number="apiSettings.resummaryThreshold" class="bbs-input bbs-num" type="number" min="0" />
-        </label>
-        <p class="bbs-field-hint">L1 总结达到多少条后压成一条 L2,0 为关闭。默认 7。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">高层总结</span>
-          <input v-model.number="apiSettings.higherResummaryThreshold" class="bbs-input bbs-num" type="number" min="0" />
-        </label>
-        <p class="bbs-field-hint">L2 及以上总结达到多少条后再压一层。高层正文更长,建议使用较小阈值；0 为关闭,默认 3。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">附带近期已完成计划</span>
-          <input v-model.number="apiSettings.recentResolvedPlansCount" class="bbs-input bbs-num" type="number" min="0" />
-        </label>
-        <p class="bbs-field-hint">在状态快照里附带「已完成的计划/悬念」,提醒 AI 别把刚了结的事又当未完成去推进或重复记录;主模型注入与摘要副API同时附带。计划、悬念各取最近这么多条(如填 5 = 最多计划 5 + 悬念 5)。0 为不附带,默认 5。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">失败重试次数</span>
-          <input v-model.number="apiSettings.summaryMaxRetries" class="bbs-input bbs-num" type="number" min="0" />
-        </label>
-        <p class="bbs-field-hint">摘要/总结请求失败(报错或返回内容无法解析)时最多额外重试几次,0 为不重试。默认 1。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">批量补摘·每批字数</span>
-          <input v-model.number="apiSettings.batchMaxChars" class="bbs-input bbs-num" type="number" min="500" step="500" />
-        </label>
-        <p class="bbs-field-hint">批量补摘时,每次请求最多打包多少字正文(清洗后)就切一批。越大越省 token/越快,但太大会让 AI 注意力分散、质量下降。默认 30000。</p>
-        <label class="bbs-num-row">
-          <span class="bbs-field-label">批量补摘·每批楼数上限</span>
-          <input v-model.number="apiSettings.batchMaxFloors" class="bbs-input bbs-num" type="number" min="1" />
-        </label>
-        <p class="bbs-field-hint">字数没到上限时,楼数到此也切批,作为兜底。默认 10。</p>
-      </Collapsible>
-
-      <!-- 注入设置 -->
-      <Collapsible title="注入设置" :open="false">
-        <p class="bbs-field-hint">选择哪些状态块注入主对话(生成正文的请求)。这些开关<strong>只影响主模型看到的内容</strong>:副 API 摘要始终能看到全量状态、照常记录,关闭某项不会导致重复记录。时间/地点、计划/悬念与自定义变量保持常驻,不在此处开关。</p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">仅注入剧情摘要</span>
-          <input v-model="apiSettings.summaryOnlyMode" type="checkbox" class="bbs-checkbox" />
-        </label>
-        <p class="bbs-field-hint">兼容角色卡自带的变量系统。开启后仍会分析、保存并在柏宝书内展示物品、角色、场景、计划和变量,但不再把当前状态注入主模型(下方各块开关也随之不生效),也不再向后续楼层正文写入物品/变量变动旁注。已有楼层中的旁注不会主动清理;场景页的「前往」功能不受影响。</p>
-
-        <hr class="bbs-rule" />
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">眼下局势</span>
-          <input v-model="apiSettings.injection.sceneFocus" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
-        </label>
-        <p class="bbs-field-hint">当前互动局势卡:局面、在场人、当前焦点、互动张力与即将发生之事,衔接当下场面。</p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">生活档案</span>
-          <input v-model="apiSettings.injection.lifeDetails" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
-        </label>
-        <p class="bbs-field-hint">控制主角及主要角色生活档案的注入。记录始终开启(AI 照常积累档案,可在角色页管理);关闭后只是不再发给主模型,重开即可恢复注入。</p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">主角信息</span>
-          <input v-model="apiSettings.injection.protagonist" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
-        </label>
-        <p class="bbs-field-hint">主角当前状态:性别、年龄、身份、外貌、着装、状态。自包含,不依赖场景信息。</p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">场景信息</span>
-          <input v-model="apiSettings.injection.scenes" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode" />
-        </label>
-        <p class="bbs-field-hint">当前地点与祖先链(详细)+ 其他已知地点(仅名称)。<strong>NPC 名册与物品信息的在场/可达判定都依赖场景树,关闭此项后这两项也随之不注入。</strong></p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">NPC 名册</span>
-          <input v-model="apiSettings.injection.npcs" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode || !apiSettings.injection.scenes" />
-        </label>
-        <p class="bbs-field-hint">在场角色全量、同区域从简、不在场仅名与身份;依赖场景信息。</p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">角色好感估计</span>
-          <input v-model="apiSettings.injection.npcAffinity" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode || !apiSettings.injection.npcs" />
-        </label>
-        <p class="bbs-field-hint">NPC 名册里的五档好感估计(内心好感/外在态度/说明)。记录与角色页展示始终开启;关闭后名册照发、只是不附带好感——适合角色卡自带好感系统、不想两套并行的场合。</p>
-
-        <!-- 不随「仅注入摘要」禁用:此开关同时管记录 -->
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">角色对主角的了解</span>
-          <input v-model="apiSettings.injection.knowledge" type="checkbox" class="bbs-checkbox" />
-        </label>
-        <p class="bbs-field-hint">记录每个角色知道(或以为)的主角的事,发给主要角色和在场角色;没记过、剧情里也没交代过的私事(身世、经历、秘密、喜好、名字)默认该角色不知道,防止角色凭人设/世界书全知主角。有记录的角色卡上会显示最近两条,点开或点灯泡按钮可查看和修改。关闭后不再记录也不再发送,已有清单保留。此项独立于「NPC 名册」:只关名册时,这里仍会带出主要/在场角色的名字。</p>
-
-        <label class="bbs-switch-row">
-          <span class="bbs-field-label">物品信息</span>
-          <input v-model="apiSettings.injection.items" type="checkbox" class="bbs-checkbox" :disabled="apiSettings.summaryOnlyMode || !apiSettings.injection.scenes" />
-        </label>
-        <p class="bbs-field-hint">随身/可达物品发全量,他处寄存仅名与数量;依赖场景信息。</p>
       </Collapsible>
 
       <!-- 排除角色 -->
