@@ -255,7 +255,10 @@ function addChannel(scope: ChannelScope = 'api') {
   editingScope.value = scope;
   editingId.value = null; // null = 新建,完成时 push
   editingChannel.value = newChannel(); // 草稿,尚未进 apiSettings
-  editingPresetMode.value = 'independent';
+  // 新建副 API 渠道时,检测到酒馆助手可用则默认选「使用 ST 当前预设」;已建渠道与主 API 保持不变
+  const hasPresetHelper = currentPresetAvailable();
+  presetHelperMissing.value = !hasPresetHelper;
+  editingPresetMode.value = scope === 'api' && hasPresetHelper ? 'current-preset' : 'independent';
   editingPresetName.value = '';
 }
 function openChannel(id: string, scope: ChannelScope = 'api') {

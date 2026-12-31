@@ -473,6 +473,7 @@ describe.each(['automatic', 'manual'] as const)('compression audit output (%s)',
 
   function seedInputs(level: number, texts?: string[]): string[] {
     const chat = [0, 1].map(index => message(false, {
+      is_system: true,
       extra: { bbs_leaf: { ...leaf(), id: `leaf-${index}`, text: texts?.[index] ?? leaf().text, createdAt: index } },
     }));
     useChat(chat);

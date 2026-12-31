@@ -845,11 +845,13 @@ export async function maybeSummarizePrevAi(
   const ceiling = prevAiFloor(chat, skipLastAi);
   if (ceiling < 0) return;
 
-  // 范围内最早的待摘 AI 楼(洞优先);没有则仅跑收尾(隐藏窗口可能变化)。
+  // 范围内最早的待摘 AI 楼(洞优先);没有则仅跑收尾(隐藏窗口可能刚满并批量隐藏新一批旧楼)。
   const pending = pendingAiFloors(chat);
   const target = pending.find(f => f <= ceiling);
   if (target === undefined) {
     await afterSummaryHideAndInject(chat);
+    // 刚隐藏进来的旧楼可能让已隐藏 L0 叶子跨过自动总结阈值,同步检查一次
+    await resummarizeNow();
     return;
   }
 
@@ -1367,8 +1369,13 @@ async function runSummaryInner(aiFloor: number, options: RunSummaryOptions = {})
   engineState.lastError = '';
   try {
     await summarizeFloorWork(chat, aiFloor, sender, options);
-    // 摘要积累到阈值则触发总结
-    if (options.checkResummary !== false) await checkResummary();
+    // 摘要积累到阈值则触发总结:先同步滑动窗口隐藏,使新出窗的旧楼立刻成为已隐藏叶子再判断,
+    // 确保自动总结精准跟随批量隐藏切窗那一轮发生,既保住 leafKeepRecent 缓冲又不中途打断缓存。
+    if (options.checkResummary !== false) {
+      await syncWindowHiddenState(chat);
+      refreshInjection();
+      await checkResummary();
+    }
   } catch (e) {
     engineState.lastError = e instanceof Error ? e.message : String(e);
   } finally {
@@ -1596,7 +1603,10 @@ export async function batchBackfill(opts: BatchBackfillOpts = {}): Promise<Batch
       done = floors.filter(f => leafValid(chat[f])).length;
       batchState.done = done;
     }
-    // 连锁触发总结(可能跨多层),失败写 lastError 不影响已落叶子
+    // 先把超出保留窗口的已补摘旧楼同步隐藏,再按已隐藏叶子连锁触发自动总结(L1/L2),
+    // 既保证批量补摘后立即产出应有的总结,又实打实保住紧贴原文的 leafKeepRecent 条详细 L0 缓冲。
+    await syncWindowHiddenState(chat);
+    refreshInjection();
     await checkResummary();
   } catch (e) {
     engineState.lastError = e instanceof Error ? e.message : String(e);
@@ -1681,9 +1691,15 @@ function rootsAtLevel(level: number, chat: STMessage[]): RootView[] {
   if (level === 0) {
     const out: RootView[] = [];
     for (let i = 0; i < chat.length; i++) {
-      if (chat[i]?.extra?.bbs_omit) continue; // 番外楼:不进森林压缩
-      if (!leafValid(chat[i])) continue;
-      const lf = getLeaf(chat[i]) as LeafExtra;
+      const m = chat[i];
+      if (!m || m.extra?.bbs_omit) continue; // 番外楼:不进森林压缩
+      // 只把「已隐藏」楼层的有效叶子纳入 L0→L1 自动压缩:
+      //  1) 未隐藏楼层仍在原文窗口内,不该提前占掉 leafKeepRecent 缓冲名额,避免切窗后掉成「L1 + 正文」断崖;
+      //  2) 批量隐藏蓄水期不会有新楼进入已隐藏区,自动总结只在切窗隐藏那一轮同步发生,不中途改写顶部破缓存;
+      //  3) 与历史摘要注入(只选 active=is_system 的叶子)口径一致,新 L1 诞生即可完整生效。
+      if (m.is_system !== true) continue;
+      if (!leafValid(m)) continue;
+      const lf = getLeaf(m) as LeafExtra;
       if (collected.has(lf.id)) continue; // 已被某 L1 收纳
       out.push({ id: lf.id, text: llmString(lf.text), createdAt: lf.createdAt, timeStart: llmOptionalScalar(lf.timeStart), timeEnd: llmOptionalScalar(lf.timeEnd) }); // 已按楼层序
     }

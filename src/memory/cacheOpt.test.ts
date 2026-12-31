@@ -7,7 +7,7 @@ import type { STContext, STMessage } from '@/st/context';
 import * as notices from '@/st/toast';
 import { scanCacheInterferencesFromData } from './cacheAudit';
 import { comparePromptPrefix } from './cacheDiag';
-import { resolveActiveWindowStart, resolveKeepStart, summarizeFloor } from './engine';
+import { checkResummary, resolveActiveWindowStart, resolveKeepStart, summarizeFloor } from './engine';
 import {
   buildHistoryInjectionText,
   buildHistoryRelativeTimeTable,
@@ -54,6 +54,8 @@ describe('prompt caching optimization', () => {
     cacheWindowStep: apiSettings.cacheWindowStep,
     autoSummaryEnabled: apiSettings.autoSummaryEnabled,
     summaryOnlyMode: apiSettings.summaryOnlyMode,
+    leafBatchThreshold: apiSettings.leafBatchThreshold,
+    leafKeepRecent: apiSettings.leafKeepRecent,
   };
 
   beforeEach(() => {
@@ -470,6 +472,52 @@ describe('prompt caching optimization', () => {
       expect(beforePrompt?.severity).toBe('high');
       expect(afterPrompt?.severity).toBe('low');
       expect(afterPrompt?.evidence).toContain('首次分叉');
+    });
+  });
+
+  describe('checkResummary hidden-only leaf pool (prevents compression cliff during batching)', () => {
+    it('ignores still-visible window leaves so leafKeepRecent always protects hidden L0 buffer', async () => {
+      apiSettings.leafBatchThreshold = 4;
+      apiSettings.leafKeepRecent = 2; // 需要已隐藏区 >= 6 才压最旧 4 条
+
+      // 前 4 条已隐藏(is_system=true),后 4 条仍在原文窗口里未隐藏(但后台已生成 L0 叶子)
+      const chat: STMessage[] = [];
+      for (let i = 0; i < 8; i++) {
+        const hidden = i < 4;
+        chat.push(makeUser(i, hidden));
+        chat.push(makeAi(i, {
+          hidden,
+          leaf: makeLeaf(`lf_${i}`, `第${i}楼详细摘要`, `2026/9/10 10:0${i}`, `2026/9/10 10:1${i}`),
+        }));
+      }
+
+      const mockReq = vi.spyOn(client, 'requestViaMainApi').mockResolvedValue(
+        JSON.stringify({ summary: '第0-3楼合并总结' }),
+      );
+      vi.spyOn(context, 'getContext').mockReturnValue({
+        chat,
+        name1: 'User',
+        name2: 'Char',
+        chatMetadata: {},
+        getCurrentChatId: () => 'chat_cliff',
+        setExtensionPrompt: vi.fn(),
+        saveMetadataDebounced: vi.fn(),
+      } as unknown as STContext);
+
+      // 蓄水期:全部叶子共 8 条 >= 6,但已隐藏区只有 4 条 < 6 → 不触发压缩,不中途破缓存
+      expect(await checkResummary()).toBe(0);
+      expect(mockReq).not.toHaveBeenCalled();
+
+      // 批量隐藏切窗:把 i=4,5,6 三条也隐藏(已隐藏区达到 7 >= 6)
+      for (const i of [4, 5, 6]) {
+        chat[i * 2].is_system = true;
+        chat[i * 2 + 1].is_system = true;
+      }
+      expect(await checkResummary()).toBe(1);
+      expect(mockReq).toHaveBeenCalledOnce();
+      // 只压缩最旧 4 条已隐藏叶子;lf_4, lf_5, lf_6 三条已隐藏详细叶子完整保留在原文窗口前当缓冲
+      expect(memory.summaries).toHaveLength(1);
+      expect(memory.summaries[0].childIds).toEqual(['lf_0', 'lf_1', 'lf_2', 'lf_3']);
     });
   });
 });
