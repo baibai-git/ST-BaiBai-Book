@@ -239,7 +239,7 @@ export interface ApiSettings {
    */
   cacheFriendlyMode: boolean;
   /**
-   * 缓存友好模式下的「批量隐藏步长」(AI 消息条数,默认 8;0 = 仍逐楼隐藏)。
+   * 缓存兼容模式下的「批量隐藏步长」(AI 消息条数,默认 5;0 = 仍逐楼隐藏)。
    * 窗口内可见 AI 消息涨到 keepRecent + cacheWindowStep 时,一次性把最旧的超出部分批量隐藏并回落到 keepRecent;
    * 在两次切窗之间的连续 cacheWindowStep 轮里,顶部历史摘要与窗口正文纯 append-only,前缀缓存稳定命中。
    */
@@ -425,7 +425,7 @@ function defaults(): ApiSettings {
     injection: { sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
     keepRecent: 3,
     cacheFriendlyMode: false,
-    cacheWindowStep: 8,
+    cacheWindowStep: 5,
     excludedChars: [],
     excludedWorldNames: [],
     // 空起步:内置默认规则(DEFAULT_WI_PATTERNS)由 hydrateSettings「播种」发放,只发一次。
@@ -536,11 +536,11 @@ function normalize(raw: unknown): ApiSettings {
   // 缓存兼容模式:布尔,老配置缺失时默认关闭(与原版行为一致,用户按需在缓存设置区开启)
   merged.cacheFriendlyMode =
     typeof merged.cacheFriendlyMode === 'boolean' ? merged.cacheFriendlyMode : false;
-  // 批式隐藏步长:非负整数,缺失/非法回退默认 8(0 = 退化为逐楼隐藏)
+  // 批式隐藏步长:非负整数,缺失/非法回退默认 5(0 = 退化为逐楼隐藏)
   merged.cacheWindowStep =
     Number.isFinite(merged.cacheWindowStep) && merged.cacheWindowStep >= 0
       ? Math.floor(merged.cacheWindowStep)
-      : 8;
+      : 5;
   // 叶子层保留条数:非负整数,缺失/非法回退默认 3(0=旧行为攒够即全压)
   merged.leafKeepRecent =
     Number.isFinite(merged.leafKeepRecent) && merged.leafKeepRecent >= 0

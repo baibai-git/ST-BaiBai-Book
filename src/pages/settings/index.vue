@@ -1239,7 +1239,7 @@ function exportPublicApiDocument() {
           />
         </label>
         <p class="bbs-field-hint">
-          超出「保留最近 AI 消息数」后，攒满这么多条 AI 回复再一起隐藏，避免每轮破坏缓存（默认 8，0 = 逐条隐藏）。
+          超出「保留最近 AI 消息数」后，攒满这么多条 AI 回复再一起隐藏，避免每轮破坏缓存（默认 5，0 = 逐条隐藏）。
         </p>
 
         <hr class="bbs-rule" />

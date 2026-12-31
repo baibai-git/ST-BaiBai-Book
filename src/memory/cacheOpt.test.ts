@@ -76,8 +76,9 @@ describe('prompt caching optimization', () => {
   });
 
   describe('default settings', () => {
-    it('keeps cacheFriendlyMode disabled by default for backward compatibility', () => {
+    it('keeps cacheFriendlyMode disabled by default and cacheWindowStep at 5', () => {
       expect(savedSettings.cacheFriendlyMode).toBe(false);
+      expect(savedSettings.cacheWindowStep).toBe(5);
     });
   });
 
