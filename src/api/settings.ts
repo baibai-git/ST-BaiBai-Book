@@ -228,11 +228,11 @@ export interface ApiSettings {
   /** 保留最近 N 条 AI 消息发全文(滑动窗口最小下限);超出后与 cacheWindowStep 共同决定批式隐藏 */
   keepRecent: number;
   /**
-   * 缓存友好模式(默认开):优化主对话 Prompt 前缀稳定性,大幅提升 LLM Prompt Caching 命中率。
+   * 缓存兼容模式(默认关):优化主对话 Prompt 前缀稳定性,大幅提升 LLM Prompt Caching 命中率。
    * 开启后:
    *  - 批式截断窗口:保留窗口按「keepRecent ~ keepRecent + cacheWindowStep」滞回运转,蓄水期只追加正文、
    *    不逐轮滚动隐藏与改写顶部历史摘要,攒够 cacheWindowStep 条才一次性批量隐藏;
-   *  - 顶部历史摘要去掉动态相对时间(保留绝对时间与静态周几),底部状态块补一行今日/昨日日期锚点;
+   *  - 顶部历史摘要去掉动态相对时间(保留绝对时间与静态周几),底部状态块补今/昨/前天锚点与历史日期距今对照表;
    *  - 停止向已落定的历史楼层正文回写 <bbs_items>/<bbs_vars> 旁注,改在底部状态块汇总近期变动;
    *  - 状态块固定沉底 D0(附结算时点声明),完整时间标签规则上移顶部静态区、D0 仅留极短提醒。
    * 关闭后完全退回逐楼滑动 + D1/D2 状态 + 顶部相对时间 + 正文旁注的传统模式。
@@ -424,7 +424,7 @@ function defaults(): ApiSettings {
     summaryOnlyMode: false,
     injection: { sceneFocus: true, lifeDetails: true, protagonist: true, npcs: true, npcAffinity: true, items: true, scenes: true, knowledge: true },
     keepRecent: 3,
-    cacheFriendlyMode: true,
+    cacheFriendlyMode: false,
     cacheWindowStep: 8,
     excludedChars: [],
     excludedWorldNames: [],
@@ -533,9 +533,9 @@ function normalize(raw: unknown): ApiSettings {
   merged.channels = (Array.isArray(merged.channels) ? merged.channels : []).map(normalizeChannel);
   // 字数档位:仅两个合法值,旧数据缺失/非法回退详细(= 老用户行为不变)
   merged.verbosity = merged.verbosity === 'concise' ? 'concise' : 'detailed';
-  // 缓存友好模式:布尔,老配置缺失时默认开启以获得前缀缓存收益
+  // 缓存兼容模式:布尔,老配置缺失时默认关闭(与原版行为一致,用户按需在缓存设置区开启)
   merged.cacheFriendlyMode =
-    typeof merged.cacheFriendlyMode === 'boolean' ? merged.cacheFriendlyMode : true;
+    typeof merged.cacheFriendlyMode === 'boolean' ? merged.cacheFriendlyMode : false;
   // 批式隐藏步长:非负整数,缺失/非法回退默认 8(0 = 退化为逐楼隐藏)
   merged.cacheWindowStep =
     Number.isFinite(merged.cacheWindowStep) && merged.cacheWindowStep >= 0

@@ -51,12 +51,80 @@ function optText(v: unknown): string | undefined {
   return scalarText(v) || undefined;
 }
 
+let lastDerivedFingerprint = '';
+
+/**
+ * 计算当前聊天的轻量派生指纹(O(N),千楼 <0.5ms):
+ * 仅用于「打开面板时要不要重新跑全量 deriveMemory」,绝不影响显式 recomputeDerived()。
+ * 覆盖 chatId、楼数、每楼的隐藏/番外/swipe/叶子身份、导入历史数、以及最新若干楼的正文长度/时间标签。
+ */
+function chatDerivedFingerprint(chatId: string, chat: STMessage[] | null): string {
+  if (!chat) return `${chatId}:null:${memory.summaries.length}`;
+  let h = 2166136261;
+  const mix = (n: number) => {
+    h ^= n | 0;
+    h = Math.imul(h, 16777619);
+  };
+  const mixStr = (s: string) => {
+    for (let i = 0; i < s.length; i++) mix(s.charCodeAt(i));
+    mix(0xff);
+  };
+  mixStr(chatId);
+  mix(chat.length);
+  mix(memory.summaries.length);
+  for (let i = 0; i < chat.length; i++) {
+    const m = chat[i];
+    if (!m) { mix(0); continue; }
+    const flags =
+      (m.is_user ? 1 : 0) |
+      (m.is_system ? 2 : 0) |
+      (m.extra?.bbs_omit ? 4 : 0);
+    mix(flags);
+    mix(typeof m.swipe_id === 'number' ? m.swipe_id : 0);
+    const lf = getLeaf(m);
+    if (lf) {
+      mixStr(lf.id ?? '');
+      mix(typeof lf.swipe === 'number' ? lf.swipe : 0);
+      mix(typeof lf.createdAt === 'number' ? lf.createdAt : 0);
+      mix(typeof lf.text === 'string' ? lf.text.length : 0);
+    } else {
+      mix(0);
+    }
+  }
+  // 末尾 6 楼额外混入正文长度与尾段(捕捉用户在最新楼刚编辑正文时间标签)
+  const tailStart = Math.max(0, chat.length - 6);
+  for (let i = tailStart; i < chat.length; i++) {
+    const mes = chat[i]?.mes;
+    if (typeof mes === 'string') {
+      mix(mes.length);
+      mixStr(mes.slice(0, 64));
+      mixStr(mes.slice(-64));
+    }
+  }
+  return `${chatId}:${chat.length}:${memory.summaries.length}:${h >>> 0}`;
+}
+
+/**
+ * 按需同步派生缓存:仅当聊天结构/叶子/最新楼正文发生变化时才执行全量 recomputeDerived()。
+ * 供打开摘要页等高频 UI 入口调用,避免千楼聊天里每次开窗都重放全量 delta 并触发全页级联重算。
+ */
+export function syncDerivedIfNeeded(): boolean {
+  const ctx = getContext();
+  const chatId = ctx?.getCurrentChatId?.() ?? '';
+  const chat = chatId ? ctx?.chat ?? null : null;
+  const fp = chatDerivedFingerprint(chatId, chat);
+  if (fp === lastDerivedFingerprint && derivedMeta.rev > 0) return false;
+  recomputeDerived();
+  return true;
+}
+
 /** 重放 chat 得到 state/items/plans,原地写回;并刷新 derivedMeta */
 export function recomputeDerived(): void {
   const ctx = getContext();
   // 欢迎页(未进入任何聊天)getCurrentChatId 为空,但 chat 里可能残留上次的 #0,
   // 不属于任何聊天的楼层不该被判为「未摘要」,故此时视作无 chat。
-  const chat = ctx?.getCurrentChatId?.() ? ctx.chat ?? null : null;
+  const chatId = ctx?.getCurrentChatId?.() ?? '';
+  const chat = chatId ? ctx?.chat ?? null : null;
   const d = deriveMemory(chat);
   memory.state.time = d.state.time;
   memory.state.location = d.state.location;
@@ -104,6 +172,7 @@ export function recomputeDerived(): void {
   derivedMeta.latestStoryTime = latestStoryTime(chat);
   // 待摘要楼层(AI 楼且无有效叶子),供摘要页「未摘要楼层」列表逐楼补摘
   derivedMeta.pendingFloors = chat ? pendingAiFloors(chat) : [];
+  lastDerivedFingerprint = chatDerivedFingerprint(chatId, chat);
   derivedMeta.rev++; // 通知外部视图(楼内面板)派生已刷新
 }
 

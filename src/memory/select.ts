@@ -41,37 +41,59 @@ export function selectViewNodes(
 ): ViewNode[] {
   const { byId, roots } = view;
 
-  const collectLeaves = (n: ViewNode, acc: ViewNode[]): void => {
+  // 单趟记忆化每个节点的 { intact, hasLeaf, allEligible, minFloor },
+  // 消除高层压缩节点在 canRepresent 与 sort comparator 里反复递归整棵子树的 O(N*depth*logN) 开销。
+  interface NodeStats {
+    intact: boolean;
+    hasLeaf: boolean;
+    allEligible: boolean;
+    minFloor: number;
+  }
+  const statsMemo = new Map<string, NodeStats>();
+  const getStats = (n: ViewNode): NodeStats => {
+    const cached = statsMemo.get(n.id);
+    if (cached) return cached;
     if (n.kind === 'leaf' || n.atomic) {
-      acc.push(n);
-      return;
+      const floor = n.atomic ? (n.floorStart ?? n.msgIndex) : n.msgIndex;
+      const st: NodeStats = {
+        intact: true,
+        hasLeaf: true,
+        allEligible: leafEligible(n),
+        minFloor: floor,
+      };
+      statsMemo.set(n.id, st);
+      return st;
     }
+    // 防环占位:递归未归前视作不完整
+    const placeholder: NodeStats = { intact: false, hasLeaf: false, allEligible: false, minFloor: Number.MAX_SAFE_INTEGER };
+    statsMemo.set(n.id, placeholder);
+    let intact = n.childIds.length > 0;
+    let hasLeaf = false;
+    let allEligible = true;
+    let minFloor = Number.MAX_SAFE_INTEGER;
     for (const cid of n.childIds) {
       const c = byId.get(cid);
-      if (c) collectLeaves(c, acc);
+      if (!c) {
+        intact = false;
+        continue;
+      }
+      const cs = getStats(c);
+      if (!cs.intact) intact = false;
+      if (cs.hasLeaf) {
+        hasLeaf = true;
+        if (!cs.allEligible) allEligible = false;
+        if (cs.minFloor < minFloor) minFloor = cs.minFloor;
+      }
     }
+    const res: NodeStats = { intact, hasLeaf, allEligible: hasLeaf && allEligible, minFloor };
+    statsMemo.set(n.id, res);
+    return res;
   };
-  // 完好:每个 childId 都能解析(无悬空)且子节点自身也完好;叶子恒完好。memoized。
-  const intactMemo = new Map<string, boolean>();
-  const isIntact = (n: ViewNode): boolean => {
-    if (n.kind === 'leaf' || n.atomic) return true;
-    const cached = intactMemo.get(n.id);
-    if (cached !== undefined) return cached;
-    intactMemo.set(n.id, false); // 防环:递归未归前先占位 false
-    let ok = n.childIds.length > 0;
-    for (const cid of n.childIds) {
-      const c = byId.get(cid);
-      if (!c || !isIntact(c)) { ok = false; break; } // 悬空 child ⇒ 不完整
-    }
-    intactMemo.set(n.id, ok);
-    return ok;
-  };
+
   // 可作为整体代表:完好 + 全部后代叶子都合格。
   const canRepresent = (n: ViewNode): boolean => {
-    if (!isIntact(n)) return false;
-    const ls: ViewNode[] = [];
-    collectLeaves(n, ls);
-    return ls.length > 0 && ls.every(leafEligible);
+    const st = getStats(n);
+    return st.intact && st.allEligible;
   };
 
   const chosen: ViewNode[] = [];
@@ -94,17 +116,8 @@ export function selectViewNodes(
   };
   for (const r of roots) visit(r);
 
-  // 时间序拼接:叶子用楼层序;压缩节点用其最早后代叶子的楼层序
-  const sortKey = (n: ViewNode): number => {
-    if (n.kind === 'leaf') return n.msgIndex;
-    if (n.atomic) return n.floorStart ?? n.msgIndex;
-    const ls: ViewNode[] = [];
-    collectLeaves(n, ls);
-    return ls.length
-      ? Math.min(...ls.map(l => l.atomic ? (l.floorStart ?? l.msgIndex) : l.msgIndex))
-      : Number.MAX_SAFE_INTEGER;
-  };
-  return chosen.sort((a, b) => sortKey(a) - sortKey(b));
+  // 时间序拼接:叶子用楼层序;压缩节点用其最早后代叶子的楼层序(O(1) 读缓存)
+  return chosen.sort((a, b) => getStats(a).minFloor - getStats(b).minFloor);
 }
 
 /* ============ 生活小档案:三投放层选择(纯函数,注入与测试共用) ============ */

@@ -60,6 +60,24 @@ const valid = computed(() => {
 const d = computed<StoredDelta | null>(() => leaf.value?.delta ?? null);
 
 const expanded = ref(false);
+// 抽屉懒挂载:高楼层聊天里可能同时挂有上百个楼内面板,未展开前不渲染抽屉 DOM 与各类变动 tags,
+// 防止每次 derivedMeta.rev++ 时所有未展开楼层一起重算 6 组 tags 甚至触发 planContentById 扫全聊天。
+const everExpanded = ref(false);
+const drawerOpen = ref(false);
+watch(expanded, val => {
+  if (val) {
+    if (!everExpanded.value) {
+      everExpanded.value = true;
+      requestAnimationFrame(() => {
+        if (expanded.value) drawerOpen.value = true;
+      });
+    } else {
+      drawerOpen.value = true;
+    }
+  } else {
+    drawerOpen.value = false;
+  }
+});
 const busy = ref(false);
 const regenerateConfirmOpen = ref(false);
 
@@ -722,8 +740,8 @@ const groups = computed(() => [
         </button>
       </header>
 
-      <!-- 卡片体 = 抽屉(grid 高度过渡) -->
-      <div class="bbs-fp-drawer" :class="{ 'is-open': expanded }">
+      <!-- 卡片体 = 抽屉(首次展开前不挂载 DOM;展开后 grid 高度过渡) -->
+      <div v-if="everExpanded" class="bbs-fp-drawer" :class="{ 'is-open': drawerOpen }">
         <div class="bbs-fp-drawer-inner">
           <div class="bbs-fp-drawer-body">
             <p v-if="omit" class="bbs-fp-note">此楼已标为番外,以下数据不参与记忆;取消番外即恢复。</p>

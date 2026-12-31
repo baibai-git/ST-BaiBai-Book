@@ -8,23 +8,25 @@ import { batchBackfill, batchState, cancelBatchBackfill, engineState, floorBackf
 import { estimateInjectionTokenBreakdown, refreshInjection, selectViewNodes, type ViewNode } from '@/memory/inject';
 import { compactTimeLabel, formatRange, splitTimeLabel } from '@/memory/timeTag';
 import { relativeTimeLabel, weekdayLabel } from '@/memory/timeRel';
-import { derivedMeta, memory, recomputeDerived } from '@/memory/store';
+import { derivedMeta, memory, recomputeDerived, syncDerivedIfNeeded } from '@/memory/store';
 import type { SceneFocus } from '@/memory/types';
 import { getContext } from '@/st/context';
 import { toast } from '@/st/toast';
-import { computed, nextTick, onMounted, onUnmounted, provide, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, provide, ref, watch } from 'vue';
 import SummaryNode from './SummaryNode.vue';
 import { SUMMARY_CTX, type SummaryRow } from './ctx';
 
-// 打开摘要页时强制重算一次派生:未摘要楼层等派生缓存只在特定事件刷新,
-// 边聊边攒的新 AI 楼可能没触发刷新,进页先对齐一次,避免列表漏楼。
-onMounted(() => recomputeDerived());
+// 打开摘要页时按需同步派生:只在聊天结构/最新楼层可能漂移时重算(由 syncPendingAndDerived 按指纹决定),
+// 避免高楼层聊天里每次开关柏宝书都全量重放数千条叶子 + 触发全部 FloorPanel 级联重算。
+onMounted(() => syncDerivedIfNeeded());
 
-// 切聊天:重置临时视图态(展开/搜索/选择),避免上个聊天的残留跨聊天带过来。
+// 切聊天:重置临时视图态(展开/搜索/选择/分页),避免上个聊天的残留跨聊天带过来。
 const resetViewStates = () => {
   expanded.value = new Set();
   searchQuery.value = '';
   searchOpen.value = false;
+  pendingExpanded.value = false;
+  visibleLimit.value = PAGE_SIZE;
   closeImportHistory();
   exitSelectMode();
 };
@@ -211,8 +213,18 @@ function clearFocus() {
 }
 
 /* ============ 未摘要楼层 ============
- * derivedMeta.pendingFloors = AI 楼且无有效叶子,由旧到新;此处倒序展示(新楼在前)。 */
+ * derivedMeta.pendingFloors = AI 楼且无有效叶子,由旧到新;此处倒序展示(新楼在前)。
+ * 高楼层旧聊天尚未补摘时可能有数百上千楼:默认只渲染最近 30 枚芯片,其余点「展开全部」再挂,
+ * 避免一次挂载上千个 <button> 卡死首屏。 */
+const PENDING_PREVIEW_CAP = 30;
+const pendingExpanded = ref(false);
 const pendingFloors = computed(() => [...derivedMeta.pendingFloors].sort((a, b) => b - a));
+const shownPendingFloors = computed(() =>
+  pendingExpanded.value || pendingFloors.value.length <= PENDING_PREVIEW_CAP
+    ? pendingFloors.value
+    : pendingFloors.value.slice(0, PENDING_PREVIEW_CAP),
+);
+const hiddenPendingCount = computed(() => Math.max(0, pendingFloors.value.length - shownPendingFloors.value.length));
 const summarizingFloor = computed<number | null>(() => {
   // derivedMeta.rev 让切聊天后的 computed 重新核对当前 chatId。
   void derivedMeta.rev;
@@ -332,8 +344,49 @@ const byId = computed<Map<string, ViewNode>>(() => {
   return m;
 });
 
-/** 递归解析某节点覆盖的叶子楼层集合(comp 取全部后代有效叶子;失效 child 取不到则跳过)。 */
+/**
+ * 整棵森林的楼层范围缓存(id → [lo, hi]):单趟记忆化计算,避免在排序/渲染时对高层总结重复 DFS 全子树。
+ */
+const floorRangeById = computed<Map<string, [number, number]>>(() => {
+  const map = byId.value;
+  const memo = new Map<string, [number, number]>();
+  const visiting = new Set<string>();
+  const calc = (n: ViewNode): [number, number] => {
+    const cached = memo.get(n.id);
+    if (cached) return cached;
+    if (visiting.has(n.id)) return [-1, -1];
+    visiting.add(n.id);
+    let lo = Infinity;
+    let hi = -Infinity;
+    if (n.atomic) {
+      if (typeof n.floorStart === 'number') { lo = Math.min(lo, n.floorStart); hi = Math.max(hi, n.floorStart); }
+      if (typeof n.floorEnd === 'number') { lo = Math.min(lo, n.floorEnd); hi = Math.max(hi, n.floorEnd); }
+    } else if (n.kind === 'leaf') {
+      lo = n.msgIndex;
+      hi = n.msgIndex;
+    } else {
+      for (const cid of n.childIds) {
+        const c = map.get(cid);
+        if (!c) continue;
+        const [a, b] = calc(c);
+        if (a >= 0) lo = Math.min(lo, a);
+        if (b >= 0) hi = Math.max(hi, b);
+      }
+    }
+    visiting.delete(n.id);
+    const res: [number, number] = lo <= hi && Number.isFinite(lo) ? [lo, hi] : [-1, -1];
+    memo.set(n.id, res);
+    return res;
+  };
+  for (const n of map.values()) calc(n);
+  return memo;
+});
+
+/** 查某节点覆盖的叶子楼层范围(O(1) 读缓存;仅在自定义 map 兜底时现场递归)。 */
 function nodeFloors(n: ViewNode, map: Map<string, ViewNode>): [number, number] {
+  if (map === byId.value) {
+    return floorRangeById.value.get(n.id) ?? [-1, -1];
+  }
   const acc: number[] = [];
   const seen = new Set<string>();
   const walk = (x: ViewNode): void => {
@@ -385,7 +438,9 @@ const rootNodes = computed<ViewNode[]>(() => {
   return chosen.sort((a, b) => nodeFloors(b, map)[1] - nodeFloors(a, map)[1]);
 });
 
-/* ---- 视图态:展开 / 搜索 / 选择(三者互斥,均为临时 UI 态,不持久化) ---- */
+/* ---- 视图态:展开 / 搜索 / 选择 / 渐进分页(均为临时 UI 态,不持久化) ---- */
+const PAGE_SIZE = 40;
+const visibleLimit = ref(PAGE_SIZE);
 const expanded = ref<Set<string>>(new Set()); // 已展开的 comp id
 const searchQuery = ref('');
 // 搜索框默认收起,点工具行放大镜才展开——平时不占版面。收起即清空搜索词。
@@ -393,6 +448,16 @@ const searchOpen = ref(false);
 const searchInput = ref<HTMLInputElement | null>(null);
 const selectMode = ref(false);
 const selectedIds = ref<Set<string>>(new Set());
+
+watch([searchQuery, selectMode], () => {
+  visibleLimit.value = PAGE_SIZE;
+});
+function showMoreItems() {
+  visibleLimit.value += PAGE_SIZE;
+}
+function showAllItems(total: number) {
+  visibleLimit.value = Math.max(visibleLimit.value, total);
+}
 
 /* ---- 导入旧总结:第一版只接收粘贴文本 + 从 #0 起的覆盖截止楼层。 ---- */
 const importHistoryOpen = ref(false);
@@ -524,11 +589,19 @@ function buildSearchRows(): DisplayRow[] {
 
 /** 平铺视图行:搜索命中平铺 / 选择态的根;默认视图不走这里(由 SummaryNode 递归渲染)。 */
 const visibleRows = computed<DisplayRow[]>(() => {
+  // 默认视图时不计算平铺行(避免关闭搜索/选择模式时白算整组 toRow)
+  if (!searching.value && !selectMode.value) return [];
   if (searching.value) return buildSearchRows();
   const map = byId.value;
   // 选择模式:仅根,倒序,带复选框
   return rootNodes.value.map(n => ({ ...toRow(n, map), isChild: false }));
 });
+
+/** 渐进分页切片:关闭自动总结或大列表时只先渲染前 visibleLimit 条,避免一次挂载数百上千张卡片卡顿。 */
+const pagedRootNodes = computed(() => rootNodes.value.slice(0, visibleLimit.value));
+const remainingRootCount = computed(() => Math.max(0, rootNodes.value.length - pagedRootNodes.value.length));
+const pagedVisibleRows = computed(() => visibleRows.value.slice(0, visibleLimit.value));
+const remainingVisibleRowCount = computed(() => Math.max(0, visibleRows.value.length - pagedVisibleRows.value.length));
 
 /** 搜索命中文本切片:把 text 按命中词切成 [{t, hit}] 片段,模板用 span 渲染(不走 v-html,防 XSS)。 */
 function highlightParts(text: string): Array<{ t: string; hit: boolean }> {
@@ -1059,7 +1132,7 @@ provide(SUMMARY_CTX, {
       </div>
       <div class="bbs-pending-chips">
         <button
-          v-for="f in pendingFloors"
+          v-for="f in shownPendingFloors"
           :key="f"
           class="bbs-pending-chip"
           type="button"
@@ -1069,6 +1142,22 @@ provide(SUMMARY_CTX, {
         >
           <span v-if="summarizingFloor === f" class="bbs-pending-spin"></span>
           <template v-else>#{{ f }}</template>
+        </button>
+        <button
+          v-if="hiddenPendingCount > 0"
+          class="bbs-pending-chip bbs-pending-more"
+          type="button"
+          @click="pendingExpanded = true"
+        >
+          展开其余 {{ hiddenPendingCount }} 楼
+        </button>
+        <button
+          v-else-if="pendingExpanded && pendingFloors.length > PENDING_PREVIEW_CAP"
+          class="bbs-pending-chip bbs-pending-more"
+          type="button"
+          @click="pendingExpanded = false"
+        >
+          收起
         </button>
       </div>
     </div>
@@ -1098,9 +1187,17 @@ provide(SUMMARY_CTX, {
 
     <p v-if="engineState.lastError" class="bbs-error">{{ engineState.lastError }}</p>
 
-    <!-- 默认视图:根倒序,逐层展开由 SummaryNode 递归承载(grid 高度过渡,不脱流、无闪烁) -->
+    <!-- 默认视图:根倒序,逐层展开由 SummaryNode 递归承载(懒挂载 + 渐进分页) -->
     <div v-if="!searching && !selectMode && rootNodes.length" class="bbs-summary-list">
-      <SummaryNode v-for="n in rootNodes" :key="`${n.kind}:${n.id}`" :node="n" :depth="0" />
+      <SummaryNode v-for="n in pagedRootNodes" :key="`${n.kind}:${n.id}`" :node="n" :depth="0" />
+      <div v-if="remainingRootCount > 0" class="bbs-list-more">
+        <button class="bbs-btn bbs-btn-sm" type="button" @click="showMoreItems">
+          加载更多（剩余 {{ remainingRootCount }} 条）
+        </button>
+        <button class="bbs-btn bbs-btn-sm" type="button" @click="showAllItems(rootNodes.length)">
+          显示全部
+        </button>
+      </div>
     </div>
 
     <!-- 搜索 / 选择视图:平铺列表(无逐层展开)。搜索命中含已压缩的深层节点 -->
@@ -1110,7 +1207,7 @@ provide(SUMMARY_CTX, {
       :class="{ 'is-selecting': selectMode }"
     >
       <article
-        v-for="r in visibleRows"
+        v-for="r in pagedVisibleRows"
         :key="r.key"
         class="bbs-summary-card"
         :class="{ 'is-deep': r.level > 0, 'is-stale': r.stale, 'is-child': r.isChild, 'is-selected': selectMode && selectedIds.has(r.id) }"
@@ -1177,6 +1274,14 @@ provide(SUMMARY_CTX, {
           </p>
         </div>
       </article>
+      <div v-if="remainingVisibleRowCount > 0" class="bbs-list-more">
+        <button class="bbs-btn bbs-btn-sm" type="button" @click="showMoreItems">
+          加载更多（剩余 {{ remainingVisibleRowCount }} 条）
+        </button>
+        <button class="bbs-btn bbs-btn-sm" type="button" @click="showAllItems(visibleRows.length)">
+          显示全部
+        </button>
+      </div>
     </div>
     <!-- 搜索无结果:与「还没有摘要」区分 -->
     <div v-else-if="searching" class="bbs-empty">
@@ -2198,6 +2303,19 @@ provide(SUMMARY_CTX, {
   .bbs-fold-wrap {
     transition: none;
   }
+}
+
+/* 列表渐进加载底部栏 & 未摘要楼层展开按钮 */
+.bbs-list-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 6px 0 2px;
+}
+.bbs-pending-more {
+  border-style: dashed;
+  color: var(--bbs-accent);
 }
 
 /* ============ 窄屏:类型切换撑满、状态条整齐 ============ */

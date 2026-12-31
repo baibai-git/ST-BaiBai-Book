@@ -75,6 +75,12 @@ describe('prompt caching optimization', () => {
     vi.restoreAllMocks();
   });
 
+  describe('default settings', () => {
+    it('keeps cacheFriendlyMode disabled by default for backward compatibility', () => {
+      expect(savedSettings.cacheFriendlyMode).toBe(false);
+    });
+  });
+
   describe('resolveActiveWindowStart (batch hysteresis window)', () => {
     function buildPairs(aiCount: number, hiddenAiCount = 0): STMessage[] {
       const chat: STMessage[] = [];

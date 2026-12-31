@@ -104,16 +104,21 @@ export function parseTimeRange(mes: string): { start?: string; end?: string } {
  * 用途:① 摘要页「当前时间」展示;② 历史摘要注入时相对时间的参照点(「现在」)。
  * 全部解析不到(纯架空/无标签且无叶子)→ 返回空串,调用方各自回退。
  */
+/** 快速预检消息里是否含时间标签(避免旧聊天千楼无标签时逐楼跑完整 clampToTimeTags 正则管线)。 */
+const RE_HAS_TIME_TAG = new RegExp(`<(?:${START_TAG}|${END_TAG})\\b`, 'i');
+
 export function latestStoryTime(chat: STMessage[] | null): string {
   if (!chat) return '';
   for (let i = chat.length - 1; i >= 0; i--) {
     const m = chat[i];
     if (m?.extra?.bbs_omit) continue;
     if (typeof m?.mes !== 'string' || !m.mes) continue;
-    // ① 正文标签优先
-    const { start, end } = parseTimeRange(clampToTimeTags(m.mes));
-    const tagTime = end || start;
-    if (tagTime) return tagTime;
+    // ① 正文标签优先(仅在确实包含时间标签字面量时才跑全套清洗裁剪)
+    if (RE_HAS_TIME_TAG.test(m.mes)) {
+      const { start, end } = parseTimeRange(clampToTimeTags(m.mes));
+      const tagTime = end || start;
+      if (tagTime) return tagTime;
+    }
     // ② 标签缺失 → 回退该楼有效叶子的时间(旧聊天补摘:正文无标签但叶子有时间)
     const leaf = m.extra?.bbs_leaf as LeafExtra | undefined;
     if (leaf?.id && leaf.delta && leafSwipeMatches(leaf, m)) {
